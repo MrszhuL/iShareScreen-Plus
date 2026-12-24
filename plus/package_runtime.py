@@ -1,5 +1,5 @@
 from pathlib import Path
-import sys,subprocess as sp,shutil,os,concurrent.futures as cf
+import sys,sysconfig,subprocess as sp,shutil,os,concurrent.futures as cf
 base=Path(__file__).resolve().parent.parent
 src=base/'plus'
 root=base/'build/iShareScreen Plus.app/Contents'
@@ -22,15 +22,19 @@ for orig,dest in ((py/'lib/python3.14',res/'lib/python3.14'),(site,res/'packages
     if dest.exists():shutil.rmtree(dest)
     shutil.copytree(orig,dest,ignore=ignore)
 shutil.copy2(py/'Python',libs/'libpython3.14.dylib')
-brew_prefix=Path(sp.check_output(['brew','--prefix','python@3.14'],text=True).strip())
-for orig,name in [(base/'LICENSE','iShareScreen'),(brew_prefix/'LICENSE','Python')]:
+headers=sysconfig.get_path('include')
+for orig,name in [(base/'LICENSE','iShareScreen'),(py/'lib/python3.14/LICENSE.txt','Python')]:
     shutil.copy2(orig,lic/(name+'.txt'))
 if os.getenv("ISS_DISTRIBUTION")=="1":
     arch=sp.check_output([sys.executable,'-c','import platform; print(platform.machine())'],text=True).strip()
-    run('clang','-O2','-DISS_UNIVERSAL','-mmacosx-version-min=15.0','-I'+str(brew_prefix/'Frameworks/Python.framework/Versions/3.14/Headers'),src/'ScreenSession.c',py/'Python',f'-Wl,-rpath,@executable_path/../Frameworks/{arch}','-o',base/'build/ScreenSession-universal-slice')
-run('clang','-O2','-mmacosx-version-min=15.0','-I'+str(brew_prefix/'Frameworks/Python.framework/Versions/3.14/Headers'),src/'ScreenSession.c',py/'Python','-Wl,-rpath,@executable_path/../Frameworks','-o',bin/'ScreenSession')
+    run('clang','-O2','-DISS_UNIVERSAL','-mmacosx-version-min=15.0','-I'+headers,src/'ScreenSession.c',py/'Python',f'-Wl,-rpath,@executable_path/../Frameworks/{arch}','-o',base/'build/ScreenSession-universal-slice')
+run('clang','-O2','-mmacosx-version-min=15.0','-I'+headers,src/'ScreenSession.c',py/'Python','-Wl,-rpath,@executable_path/../Frameworks','-o',bin/'ScreenSession')
 def deps(p):
     return [x.strip().split(' (compatibility')[0] for x in sp.check_output(['otool','-L',p],text=True,stderr=sp.DEVNULL).splitlines() if x.startswith('\t')]
+python_ref = sp.check_output(["otool","-D",str(py/"Python")],text=True).splitlines()[1].strip()
+slice_path = base/'build/ScreenSession-universal-slice'
+if slice_path.exists() and os.getenv("ISS_DISTRIBUTION")=="1":
+    run("install_name_tool","-change",python_ref,"@rpath/libpython3.14.dylib",slice_path)
 native=[p for p in res.rglob('*') if p.suffix in ('.so','.dylib') and p.is_file()]+[bin/'ScreenSession',libs/'libpython3.14.dylib']
 seen=set()
 while native:
@@ -43,8 +47,8 @@ while native:
             opts=[]
             if p.parent==libs:opts+=['-id','@rpath/'+p.name]
             for d in set(all_deps):
-                if not d.startswith(('/usr/local/','/opt/','/Users/')):continue
-                name='libpython3.14.dylib' if d.endswith('/Python.framework/Versions/3.14/Python') else Path(d).name
+                if d != python_ref and not d.startswith(('/usr/local/','/opt/','/Users/','/Library/Frameworks/')):continue
+                name='libpython3.14.dylib' if d == python_ref else Path(d).name
                 out=libs/name
                 if not out.exists():
                     shutil.copy2(d,out)

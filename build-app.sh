@@ -4,7 +4,11 @@ cd "$(dirname "$0")"
 app="$PWD/build/iShareScreen Plus.app"
 contents="$app/Contents"
 resources="$contents/Resources"
-python_bin="$(brew --prefix python@3.14)/bin/python3.14"
+if [[ -n "${ISS_BUILD_PYTHON:-}" ]]; then
+    python_bin="$ISS_BUILD_PYTHON"
+else
+    python_bin="$(brew --prefix python@3.14)/bin/python3.14"
+fi
 
 if [[ -e "$app" ]]; then
     printf '%s\n' "Move the existing build/iShareScreen Plus.app before rebuilding." >&2

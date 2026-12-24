@@ -19,9 +19,7 @@ for arch in x86_64 arm64; do
     contents="$incoming/iShareScreen Plus.app/Contents"
     slice="$incoming/ScreenSession-universal-slice"
     /usr/bin/lipo -verify_arch "$arch" "$slice"
-    /usr/bin/install_name_tool -change \
-        "$(/usr/bin/otool -L "$slice" | /usr/bin/awk '/Python.framework.*compatibility/{print $1; exit}')" \
-        '@rpath/libpython3.14.dylib' "$slice"
+    /usr/bin/otool -L "$slice" | /usr/bin/grep -F '@rpath/libpython3.14.dylib'
     /usr/bin/ditto "$contents/Resources" "$target/Resources/$arch"
     /usr/bin/ditto "$contents/Frameworks" "$target/Frameworks/$arch"
     test ! -e "$target/Resources/$arch/packages/av"

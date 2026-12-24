@@ -14,6 +14,7 @@ jobs:
           - runner: macos-15
             arch: arm64
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - name: Build and check native runtime
@@ -23,7 +24,15 @@ jobs:
           ISS_APP_TEST: --runtime-test
         run: |
           test "$(uname -m)" = "${{ matrix.arch }}"
-          brew install python@3.14 uv
+          if [[ "$(uname -m)" == x86_64 ]]; then
+            curl --fail --location --retry 3 --max-time 180 \
+              https://www.python.org/ftp/python/3.14.6/python-3.14.6-macos11.pkg -o "$RUNNER_TEMP/python.pkg"
+            pkgutil --check-signature "$RUNNER_TEMP/python.pkg"
+            sudo installer -pkg "$RUNNER_TEMP/python.pkg" -target /
+            export ISS_BUILD_PYTHON=/Library/Frameworks/Python.framework/Versions/3.14/bin/python3.14
+          else
+            brew install python@3.14 uv
+          fi
           ./build-app.sh
           mkdir native
           ditto "build/iShareScreen Plus.app" "native/iShareScreen Plus.app"
@@ -60,6 +69,7 @@ jobs:
       matrix:
         runner: [macos-15-intel, macos-15]
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
     steps:
       - uses: actions/download-artifact@v4
         with:
