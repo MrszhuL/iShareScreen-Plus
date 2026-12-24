@@ -1,10 +1,17 @@
 name: Build universal macOS release
 on:
   workflow_dispatch:
+    inputs:
+      native_run:
+        description: Optional run ID containing the two verified native artifacts
+        type: string
+        default: ""
 permissions:
+  actions: read
   contents: read
 jobs:
   build:
+    if: ${{ inputs.native_run == '' }}
     strategy:
       fail-fast: false
       matrix:
@@ -44,6 +51,7 @@ jobs:
           path: native.zip
   assemble:
     needs: build
+    if: ${{ !cancelled() && (needs.build.result == 'success' || inputs.native_run != '') }}
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
@@ -51,6 +59,8 @@ jobs:
         with:
           pattern: native-*
           path: input
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.native_run || github.run_id }}
       - name: Combine launcher and runtimes
         run: |
           ditto -x -k input/native-x86_64/native.zip intel
@@ -80,8 +90,8 @@ jobs:
           ditto -x -k iShareScreen-Plus-1.0.1-macOS-Universal.zip test
           app="test/iShareScreen Plus.app"
           codesign --verify --deep --strict "$app"
-          lipo -verify_arch x86_64 arm64 "$app/Contents/MacOS/iShareScreen Plus"
-          lipo -verify_arch x86_64 arm64 "$app/Contents/MacOS/ScreenSession"
+          lipo "$app/Contents/MacOS/iShareScreen Plus" -verify_arch x86_64 arm64
+          lipo "$app/Contents/MacOS/ScreenSession" -verify_arch x86_64 arm64
           env -i HOME="$HOME" TMPDIR="$TMPDIR" PATH=/usr/bin:/bin:/usr/sbin:/sbin DYLD_PRINT_LIBRARIES=1 \
             "$app/Contents/MacOS/ScreenSession" --runtime-test > result.log 2> dyld.log || { tail -50 dyld.log; exit 1; }
           cat result.log

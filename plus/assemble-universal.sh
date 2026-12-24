@@ -18,7 +18,7 @@ for arch in x86_64 arm64; do
     if [[ "$arch" == arm64 ]]; then incoming="$arm"; fi
     contents="$incoming/iShareScreen Plus.app/Contents"
     slice="$incoming/ScreenSession-universal-slice"
-    /usr/bin/lipo -verify_arch "$arch" "$slice"
+    /usr/bin/lipo "$slice" -verify_arch "$arch"
     /usr/bin/otool -L "$slice" | /usr/bin/grep -F '@rpath/libpython3.14.dylib'
     /usr/bin/ditto "$contents/Resources" "$target/Resources/$arch"
     /usr/bin/ditto "$contents/Frameworks" "$target/Frameworks/$arch"
@@ -29,7 +29,7 @@ done
 /usr/bin/lipo -create "$intel/ScreenSession-universal-slice" "$arm/ScreenSession-universal-slice" \
     -output "$target/MacOS/ScreenSession"
 for name in 'iShareScreen Plus' ScreenSession; do
-    /usr/bin/lipo -verify_arch x86_64 arm64 "$target/MacOS/$name"
+    /usr/bin/lipo "$target/MacOS/$name" -verify_arch x86_64 arm64
     /usr/bin/codesign --force --sign - "$target/MacOS/$name"
 done
 /usr/bin/codesign --force --sign - "$app"
