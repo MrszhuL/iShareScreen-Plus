@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>iShareScreen</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no" />
+<style>
+  html, body {
+    margin: 0; padding: 0; height: 100%; background: #000;
+    overflow: hidden; color: #ccc; font-family: ui-sans-serif, system-ui, sans-serif;
+  }
+  #stage {
+    width: 100vw; display: flex; align-items: center;
+    justify-content: center; background: #000; overflow: hidden;
+  }
+  /* `pixelated` keeps text crisp on integer-scale; the browser's
+     bilinear is fine on non-integer. */
+  canvas {
+    image-rendering: -webkit-optimize-contrast;
+    background: #000;
+    /* `letterbox` aspect-fit handled in JS by sizing the canvas
+       element directly. */
+    cursor: default;  /* host cursor (enc 1104) painted as CSS cursor via applyCursor */
+  }
+  /* Top bar — always visible in windowed mode so it never hides
+     stream content from clicks. Reserves its own 36 px row at the
+     top of the viewport; the stage below claims the remaining space.
+     In fullscreen mode the bar auto-hides and reveals on cursor-near-
+     top, the macOS fullscreen-menubar pattern. */
+  #topbar {
+    position: fixed; top: 0; left: 0; right: 0; height: 36px;
+    display: flex; align-items: center; gap: 8px;
+    padding: 0 10px;
+    background: rgba(15,15,15,.92);
+    border-bottom: 1px solid rgba(255,255,255,.08);
+    color: #ddd;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 12px;
+    z-index: 30;
+    transition: transform .18s ease;
+  }
+  #topbar.err { background: rgba(120,20,20,.95); color: #fff; }
+  /* In fullscreen the bar slides up by default and only re-appears
+     when the cursor enters the reveal zone. */
+  body.fullscreen #topbar {
+    transform: translateY(-100%);
+    pointer-events: none;
+  }
+  body.fullscreen #topbar.show {
+    transform: translateY(0);
+    pointer-events: auto;
+  }
+  /* Stage normally fills the viewport minus the bar; in fullscreen it
+     fills the whole viewport (the bar is overlay only when shown). */
+  #stage {
+    height: calc(100vh - 36px);
+    margin-top: 36px;
+  }
+  body.fullscreen #stage { height: 100vh; margin-top: 0; }
+  #status {
+    flex: 1 1 auto;
+    overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
+    user-select: text; -webkit-user-select: text;
+  }
+  #status.ok { color: #cfd2d6; }
+  #status.err { color: #ffb4b4; }
+  #unmute, #res {
+    flex: 0 0 auto;
+    background: rgba(255,255,255,.08); color: #fff;
+    border: 1px solid rgba(255,255,255,.18);
+    border-radius: 4px;
+    cursor: pointer;
+    height: 26px; padding: 0 8px;
+    font: inherit;
+  }
+  #unmute { width: 32px; padding: 0; text-align: center; font-size: 14px; line-height: 26px; }
+  #unmute:hover, #res:hover { background: rgba(20,120,220,.85); }
+  #res { max-width: 220px; }
+  #fs-btn {
+    flex: 0 0 auto;
+    background: rgba(255,255,255,.08); color: #fff;
+    border: 1px solid rgba(255,255,255,.18);
+    border-radius: 4px; cursor: pointer;
+    width: 32px; height: 26px; padding: 0;
+    text-align: center; font-size: 13px; line-height: 26px;
+    font: inherit;
+  }
+  #fs-btn:hover { background: rgba(20,120,220,.85); }
+  /* Prominent one-click "open a window per host monitor" — the primary path on
+     a multi-monitor host, so it's accent-coloured rather than a subtle control. */
+  #openall {
+    flex: 0 0 auto;
+    background: rgba(20,120,220,.9); color: #fff;
+    border: 1px solid rgba(90,170,255,.6);
+    border-radius: 4px; cursor: pointer;
+    height: 26px; padding: 0 10px;
+    font: inherit; font-weight: 600; white-space: nowrap;
+  }
+  #openall:hover { background: rgba(40,140,240,1); }
+</style>
+</head>
+<body>
+<div id="stage"><canvas id="screen" width="1280" height="800"></canvas></div>
+<div id="topbar">
+  <span id="status">connecting…</span>
+  <select id="res" title="Source resolution (lower = less CPU on the host's encoder)">
+    <option value="0x0">Auto</option>
+    <option value="7680x4320">7680 × 4320 (8K UHD)</option>
+    <option value="5120x2880">5120 × 2880 (5K)</option>
+    <option value="4096x2160">4096 × 2160 (4K DCI)</option>
+    <option value="3840x2400">3840 × 2400 (4K 16:10)</option>
+    <option value="3840x2160">3840 × 2160 (4K UHD)</option>
+    <option value="3456x2234">3456 × 2234 (MBP 16″)</option>
+    <option value="3024x1964">3024 × 1964 (MBP 14″)</option>
+    <option value="2880x1800">2880 × 1800 (Retina 15″)</option>
+    <option value="2560x1600">2560 × 1600 (WQXGA)</option>
+    <option value="2560x1440">2560 × 1440 (QHD)</option>
+    <option value="2560x1080">2560 × 1080 (UW-FHD)</option>
+    <option value="1920x1200">1920 × 1200 (WUXGA)</option>
+    <option value="1920x1080">1920 × 1080 (1080p)</option>
+    <option value="1680x1050">1680 × 1050 (WSXGA+)</option>
+    <option value="1600x1200">1600 × 1200 (UXGA)</option>
+    <option value="1600x900">1600 × 900 (HD+)</option>
+    <option value="1440x900">1440 × 900 (WXGA+)</option>
+    <option value="1366x768">1366 × 768 (HD)</option>
+    <option value="1280x1024">1280 × 1024 (SXGA)</option>
+    <option value="1280x800">1280 × 800 (WXGA)</option>
+    <option value="1280x720">1280 × 720 (720p)</option>
+    <option value="1024x768">1024 × 768 (XGA)</option>
+    <option value="800x600">800 × 600 (SVGA)</option>
+    <option value="640x480">640 × 480 (VGA)</option>
+  </select>
+  <button id="openall" title="This Mac has multiple monitors — open one viewer window per monitor" style="display:none"></button>
+  <select id="disp" title="This Mac has multiple monitors — open one per window" style="display:none">
+    <option value="">🖥 Displays…</option>
+  </select>
+  <button id="unmute" title="Toggle audio">🔇</button>
+  <button id="fs-btn" title="Fullscreen (auto-hides this bar)">⛶</button>
+</div>
+<script src="/viewer.js"></script>
+</body>
+</html>

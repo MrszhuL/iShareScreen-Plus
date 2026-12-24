@@ -1,0 +1,22 @@
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+build/
+dist/
+.venv/
+.idea/
+.vscode/
+tools/*
+*.pcap
+*.pcapng
+*.etl
+*.etl.NGENPDB/
+*.key
+*.log
+
+# macOS Finder metadata
+.DS_Store
+
+# Local agent / editor session scratch
+.claude/
