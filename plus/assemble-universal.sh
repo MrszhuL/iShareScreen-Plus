@@ -30,8 +30,8 @@ done
     -output "$target/MacOS/ScreenSession"
 for name in 'iShareScreen Plus' ScreenSession; do
     /usr/bin/lipo "$target/MacOS/$name" -verify_arch x86_64 arm64
-    /usr/bin/codesign --force --sign - "$target/MacOS/$name"
 done
+/usr/bin/codesign --force --sign - "$target/MacOS/ScreenSession"
 /usr/bin/codesign --force --sign - "$app"
 /usr/bin/codesign --verify --strict --deep "$app"
 /usr/bin/ditto -c -k --sequesterRsrc --keepParent "$app" "$output/iShareScreen-Plus-1.0.1-macOS-Universal.zip"

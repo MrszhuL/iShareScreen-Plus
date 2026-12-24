@@ -74,6 +74,7 @@ jobs:
             release/SHA256SUMS.txt
   validate:
     needs: assemble
+    if: ${{ !cancelled() && needs.assemble.result == 'success' }}
     strategy:
       fail-fast: false
       matrix:
@@ -102,6 +103,7 @@ jobs:
           fi
   publish:
     needs: validate
+    if: ${{ !cancelled() && needs.validate.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
