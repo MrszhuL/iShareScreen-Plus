@@ -13,6 +13,8 @@ def run(*args):
     sp.run(args,check=True,stdout=sp.DEVNULL)
 def ignore(dirname,entries):
     excluded={'__pycache__','test','tests','ensurepip','idlelib','tkinter','turtledemo','site-packages','__phello__','_virtualenv.py','_virtualenv.pth','direct_url.json','uv_cache.json','uv_build.json'}
+    if Path(dirname)==site and os.getenv("ISS_DISTRIBUTION")=="1":
+        excluded.update(n for n in entries if n=='av' or n.startswith('av-'))
     return [n for n in entries if n in excluded or n.startswith(('config-3.14','_test','_tkinter')) or n.endswith(('.pyc','.pyo','.a','.pth','.DS_Store'))]
 for d in (res,libs,bin,lic,res/'Engine'):
     d.mkdir(exist_ok=True,parents=True)
@@ -23,6 +25,9 @@ shutil.copy2(py/'Python',libs/'libpython3.14.dylib')
 brew_prefix=Path(sp.check_output(['brew','--prefix','python@3.14'],text=True).strip())
 for orig,name in [(base/'LICENSE','iShareScreen'),(brew_prefix/'LICENSE','Python')]:
     shutil.copy2(orig,lic/(name+'.txt'))
+if os.getenv("ISS_DISTRIBUTION")=="1":
+    arch=sp.check_output([sys.executable,'-c','import platform; print(platform.machine())'],text=True).strip()
+    run('clang','-O2','-DISS_UNIVERSAL','-mmacosx-version-min=15.0','-I'+str(brew_prefix/'Frameworks/Python.framework/Versions/3.14/Headers'),src/'ScreenSession.c',py/'Python',f'-Wl,-rpath,@executable_path/../Frameworks/{arch}','-o',base/'build/ScreenSession-universal-slice')
 run('clang','-O2','-mmacosx-version-min=15.0','-I'+str(brew_prefix/'Frameworks/Python.framework/Versions/3.14/Headers'),src/'ScreenSession.c',py/'Python','-Wl,-rpath,@executable_path/../Frameworks','-o',bin/'ScreenSession')
 def deps(p):
     return [x.strip().split(' (compatibility')[0] for x in sp.check_output(['otool','-L',p],text=True,stderr=sp.DEVNULL).splitlines() if x.startswith('\t')]

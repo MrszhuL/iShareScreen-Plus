@@ -22,12 +22,21 @@ int main(int argc,char **argv) {
     char buf[PATH_MAX],exe[PATH_MAX],root[PATH_MAX],script[PATH_MAX],lib[PATH_MAX];
     uint32_t n=sizeof buf;
     if (_NSGetExecutablePath(buf,&n) || !realpath(buf,exe)) return 72;
-    if (argc!=2 || (strcmp(argv[1],"--session") && strcmp(argv[1],"--self-test") && strcmp(argv[1],"--version"))) return 64;
+    if (argc!=2 || (strcmp(argv[1],"--session") && strcmp(argv[1],"--self-test") && strcmp(argv[1],"--runtime-test") && strcmp(argv[1],"--version"))) return 64;
     strlcpy(buf,exe,sizeof buf);
     char *end=strrchr(buf,'/');
     if (!end) return 72;
     *end=0;
-    if(strlcat(buf,"/../Resources",sizeof buf)>=sizeof buf || !realpath(buf,root))return 72;
+    #ifdef ISS_UNIVERSAL
+    #if defined(__arm64__)
+    const char *resources = "/../Resources/arm64";
+    #else
+    const char *resources = "/../Resources/x86_64";
+    #endif
+    #else
+    const char *resources = "/../Resources";
+    #endif
+    if(strlcat(buf,resources,sizeof buf)>=sizeof buf || !realpath(buf,root))return 72;
     if(snprintf(script,sizeof script,"%s/Engine/launch.py",root)>=sizeof script)return 72;
     if(snprintf(lib,sizeof lib,"%s/packages/glfw/libglfw.3.dylib",root)>=sizeof lib)return 72;
     setenv("PYGLFW_LIBRARY",lib,1);

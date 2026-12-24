@@ -1,0 +1,99 @@
+name: Build universal macOS release
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15-intel
+            arch: x86_64
+          - runner: macos-15
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and check native runtime
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          ISS_DISTRIBUTION: "1"
+          ISS_APP_TEST: --runtime-test
+        run: |
+          test "$(uname -m)" = "${{ matrix.arch }}"
+          brew install python@3.14 uv
+          ./build-app.sh
+          mkdir native
+          ditto "build/iShareScreen Plus.app" "native/iShareScreen Plus.app"
+          cp build/ScreenSession-universal-slice native/
+          ditto -c -k --keepParent native native.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-${{ matrix.arch }}
+          path: native.zip
+  assemble:
+    needs: build
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: native-*
+          path: input
+      - name: Combine launcher and runtimes
+        run: |
+          ditto -x -k input/native-x86_64/native.zip intel
+          ditto -x -k input/native-arm64/native.zip arm
+          plus/assemble-universal.sh intel/native arm/native release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: universal
+          path: |
+            release/iShareScreen-Plus-1.0.1-macOS-Universal.zip
+            release/SHA256SUMS.txt
+  validate:
+    needs: assemble
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15-intel, macos-15]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: universal
+      - name: Test downloaded archive on native architecture
+        run: |
+          shasum -a 256 -c SHA256SUMS.txt
+          ditto -x -k iShareScreen-Plus-1.0.1-macOS-Universal.zip test
+          app="test/iShareScreen Plus.app"
+          codesign --verify --deep --strict "$app"
+          lipo -verify_arch x86_64 arm64 "$app/Contents/MacOS/iShareScreen Plus"
+          lipo -verify_arch x86_64 arm64 "$app/Contents/MacOS/ScreenSession"
+          env -i HOME="$HOME" TMPDIR="$TMPDIR" PATH=/usr/bin:/bin:/usr/sbin:/sbin DYLD_PRINT_LIBRARIES=1 \
+            "$app/Contents/MacOS/ScreenSession" --runtime-test > result.log 2> dyld.log || { tail -50 dyld.log; exit 1; }
+          cat result.log
+          grep -F "PASS: $(uname -m) bundled runtime" result.log
+          if grep -Eq ' (/(usr/local|opt/homebrew)/)' dyld.log; then
+            echo 'Unexpected external library'
+            exit 1
+          fi
+  publish:
+    needs: validate
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: universal
+      - name: Publish verified Universal ZIP
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create v1.0.1 iShareScreen-Plus-1.0.1-macOS-Universal.zip SHA256SUMS.txt \
+            --target "$GITHUB_SHA" --title "iShareScreen Plus 1.0.1 · macOS Universal" \
+            --notes-file plus/universal-release.md

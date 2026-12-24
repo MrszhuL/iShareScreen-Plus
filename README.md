@@ -8,6 +8,10 @@
 - 鼠标离开远程画面后停止转发。触控板多指横滑切换桌面由本机处理。
 - 连接期间显示一个 Dock 图标。「Mac mini」菜单提供连接面板与断开入口。
 
+## 下载现成应用
+
+前往 [GitHub Releases](https://github.com/MrszhuL/iShareScreen-Plus/releases/latest)，下载 macOS Universal ZIP 并解压。它同时支持 Intel 和 Apple 芯片，适用 macOS 15 或更新版本。如果系统首次拦截打开，可核对下载来源及校验值后，按 [Apple 的说明](https://support.apple.com/zh-cn/102445)在「隐私与安全性」中允许打开。
+
 ## 构建 macOS 应用
 
 构建需要 macOS 15 或更新版本、Xcode Command Line Tools、Homebrew 和 Python 3.14。Apple 芯片的自建版本需使用原生 Homebrew。本发布在 Intel Mac 上验证。
@@ -20,7 +24,7 @@ cd iShareScreen-Plus
 open "build/iShareScreen Plus.app"
 ```
 
-脚本安装声明的 Python 依赖，编译原生窗口与显示组件，生成并验证本地签名的 `.app`，最后运行无需远端的自检。应用构建完成后可以从 Finder 移到「应用程序」。GitHub 发布提供源代码，应用本地构建。
+脚本安装声明的 Python 依赖，编译原生窗口与显示组件，生成并验证本地签名的 `.app`，最后运行无需远端的自检。应用构建完成后可以从 Finder 移到「应用程序」。本仓库也提供本地构建所需源码。
 
 ## 连到你的 Mac
 

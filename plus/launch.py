@@ -13,8 +13,8 @@ recovery.install()
 scrolling.install()
 from isharescreen import cli
 
-def check():
-    import av, glfw, ssl, sqlite3, lzma, VideoToolbox
+def check(*, window=True):
+    import glfw, ssl, sqlite3, lzma, VideoToolbox
     import startup_stream, native_display, bridge, dragout, motion, playback, transport
     from isharescreen.proxy.media.vtdecode import VTHevcDecoder
     from isharescreen.proxy.rate_control import RateControl
@@ -27,6 +27,11 @@ def check():
     send,recv=SRTPEncryptor(*keys,1),SRTPDecryptor(*keys)
     for payload in (b"startup",os.urandom(1380),b"ok"):
         assert recv.decrypt(send.encrypt(payload))[1]==payload
+    import platform
+    import wgpu.backends.wgpu_native
+    print(f"PASS: {platform.machine()} bundled runtime, media and 50 Mbps floor")
+    if not window:
+        return
     adv=SimpleNamespace(width=1792,height=1120,hidpi_scale=2)
     prepared=playback.prepare(adv)
     w=prepared.prepare_window('iShareScreen Plus',adv)
@@ -127,7 +132,9 @@ def connect():
 
 if sys.argv[1]=='--self-test':
     check()
+elif sys.argv[1]=='--runtime-test':
+    check(window=False)
 elif sys.argv[1]=='--version':
-    print('iShareScreen Plus 1.0.0 · macOS 15+')
+    print('iShareScreen Plus 1.0.1 · macOS 15+')
 else:
     raise SystemExit(connect())

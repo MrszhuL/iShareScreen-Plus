@@ -45,8 +45,6 @@ from .media.decoder import Decoder
 from .media.options import DecoderOptions
 from .input import AsyncInputController, InputController
 from .media.aac_eld import AacEldDecoder, make_aac_eld_decoder
-from .media.hevc import HevcDecoder
-from .media.avc import AvcDecoder
 from .media.nalu import first_donl, reassemble_group, sort_by_rtp_seq
 from .media.bitstream import remove_emulation_prevention
 from .media.hevc_rps import IRAP_RANGE, parse_slice_header_for_rps

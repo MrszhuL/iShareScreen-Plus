@@ -44,5 +44,5 @@ build/IconMaker
 /usr/bin/codesign --force --sign - "$app"
 /usr/bin/codesign --verify --strict --deep "$app"
 /usr/bin/env -i HOME="$HOME" TMPDIR="${TMPDIR:-/tmp}" PATH=/usr/bin:/bin:/usr/sbin:/sbin \
-    "$contents/MacOS/ScreenSession" --self-test
+    "$contents/MacOS/ScreenSession" "${ISS_APP_TEST:---self-test}"
 printf '%s\n' "$app"

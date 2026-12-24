@@ -30,7 +30,6 @@ class Prepared:
         import glfw
 
         glfw.init()
-        import av  # noqa: F401
         target = self.device.create_texture(
             size=(16, 16, 1),
             format=self.shape[0],
