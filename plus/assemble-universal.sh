@@ -34,6 +34,6 @@ done
 /usr/bin/codesign --force --sign - "$target/MacOS/ScreenSession"
 /usr/bin/codesign --force --sign - "$app"
 /usr/bin/codesign --verify --strict --deep "$app"
-archive="iShareScreen-Plus-1.0.14-macOS-Universal.zip"
+archive="iShareScreen-Plus-1.0.15-macOS-Universal.zip"
 /usr/bin/ditto -c -k --sequesterRsrc --keepParent "$app" "$output/$archive"
 (cd "$output" && shasum -a 256 "$archive" > SHA256SUMS.txt)

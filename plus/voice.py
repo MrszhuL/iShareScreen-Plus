@@ -1,6 +1,7 @@
 """Explicit per-session microphone forwarding. No capture or connection on import."""
 
 from collections import deque
+from contextlib import contextmanager
 from pathlib import Path
 import ctypes
 import os
@@ -105,14 +106,26 @@ def wait_ready(proc, cancel):
     raise VoiceError("远端麦克风通道不可用，请检查 BlackHole 2ch")
 
 
+@contextmanager
 def microphone(callback):
     import sounddevice as sd
 
-    return sd.RawInputStream(
+    stream = sd.RawInputStream(
         samplerate=24000, channels=1, dtype="int16", blocksize=480,
         latency="low", callback=callback,
         extra_settings=sd.CoreAudioSettings(change_device_parameters=False),
     )
+    started = False
+    try:
+        stream.start()
+        started = True
+        yield stream
+    finally:
+        try:
+            if started:
+                stream.stop()
+        finally:
+            stream.close()
 
 
 class Voice:

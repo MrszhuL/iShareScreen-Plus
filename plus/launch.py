@@ -162,6 +162,6 @@ if sys.argv[1]=='--self-test':
 elif sys.argv[1]=='--runtime-test':
     check(window=False)
 elif sys.argv[1]=='--version':
-    print('iShareScreen Plus 1.0.14 · macOS 15+')
+    print('iShareScreen Plus 1.0.15 · macOS 15+')
 else:
     raise SystemExit(connect())

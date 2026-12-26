@@ -638,8 +638,9 @@ class Bridge:
         for center, observer in self.sleep_observers:
             center.removeObserver_(observer)
         if self.voice:
-            self.stop_voice()
-            self.voice.thread.join(timeout=1)
+            voice = self.voice
+            voice.stop()
+            voice.thread.join(timeout=2)
         for observer in self.observers:
             self.workspace.removeObserver_(observer)
         self.trackpad.close()
@@ -879,8 +880,13 @@ class Bridge:
                 self.dictation_second_tap = time.monotonic() + 0.11
             return
         if key == "audio":
-            self.session._audio_user_mute = not self.session._audio_user_mute
-            self.items[key].setState_(int(not self.session._audio_user_mute))
+            muted = not self.session._audio_user_mute
+            self.session._audio_user_mute = muted
+            callback = getattr(self.session, "_audio_callback", None)
+            sink = getattr(callback, "__self__", None)
+            if sink is not None:
+                sink.set_muted(muted)
+            self.items[key].setState_(int(not muted))
             return
         if key == "voice":
             if self.voice:

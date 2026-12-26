@@ -23,7 +23,7 @@ from rendercanvas.glfw import RenderCanvas
 
 from ...proxy.protocol.negotiation import AdvertiseDims
 from ...proxy.session import Session, SessionConfig
-from .audio_sink import make_audio_sink
+from .audio_sink import make_audio_sink, terminate_audio_before_process_exit
 from .gpu import Renderer
 from .keymap import GLFW_KEY_TO_X11, _char_keysym, glfw_button_to_rfb_bit, modifier_chord_keysym
 
@@ -438,11 +438,8 @@ def _run_viewer(
             log.exception("Renderer preparation failed, using normal initialization")
     session.connect()
 
-    # Audio playback. `make_audio_sink()` returns None when the OS
-    # has no usable output device or sounddevice is missing — we
-    # silently continue with video-only in that case. When the sink
-    # is up, the proxy's audio rx thread feeds it directly; the
-    # render thread never touches it.
+    # Open the output device on the audio worker when PCM first arrives.
+    # If output is unavailable, the video continues on its own.
     audio_sink = make_audio_sink() if config.audio else None
     if audio_sink is not None:
         resources.callback(audio_sink.stop)
@@ -1745,7 +1742,9 @@ def run(config: SessionConfig, *, exit_process: bool = False, **options) -> int:
     with ExitStack() as resources:
         result = _run_viewer(config, resources=resources, **options)
     if exit_process:
-        # Retain the existing workaround for native destructor crashes at exit.
+        # This bypasses Python atexit handlers, so release PortAudio first.
+        terminate_audio_before_process_exit()
+        # Retain the workaround for native video destructor crashes at exit.
         os._exit(result)
     return result
 

@@ -1,39 +1,13 @@
-"""PCM playback sink for the desktop frontend.
+"""Desktop audio playback with a bounded jitter buffer.
 
-The proxy's audio RX thread decodes Apple's PT=101 AAC-ELD-SBR into
-float32 stereo @ 48 kHz and pushes each chunk through
-`Session.set_audio_callback`. This module receives those chunks on
-the proxy thread and hands them to the OS sound device on a separate
-PortAudio realtime callback thread, with a small jitter buffer in
-between.
-
-The render loop never handles PCM. A Plus microphone session can pause playback:
-
-  proxy audio rx thread          PortAudio callback thread
-  ─────────────────────          ──────────────────────────
-  feed(pcm) ──┐                  cb(outdata, frames) ── drains queue
-              ▼                                          (drops chunks
-       deque [(t, pcm), ...] ◀──────────────────────── older than 100 ms,
-              ▲                                          fills silence on
-              └── stop() drops + closes stream            empty)
-
-Sync model: wall-clock master with a fixed-target jitter buffer. The
-sound card consumes samples at its own steady rate; we never resample
-or stretch. If the audio decoder lags, the callback writes silence for
-that block (≈5 ms) and continues. If the audio decoder bursts (e.g.
-after a network hiccup), chunks older than `JITTER_TARGET_S +
-SLACK_LATE_S` are dropped at the head of the queue rather than queued
-for late playback. Net: a stalled audio path NEVER blocks the render
-thread, and a long audio backlog NEVER produces a delayed flood.
-
-Latency budget on macOS CoreAudio @ blocksize=240, latency='low':
-~10 ms output buffer + 40 ms jitter target = ~50 ms steady-state
-end-to-end. Windows WASAPI shared mode adds ~5-10 ms on top; Linux
-ALSA-via-PipeWire is in the same range.
+The RX thread queues decoded audio. A dedicated worker opens or closes the
+PortAudio stream. The PortAudio callback only drains the queue. Silence from
+the host leaves the device closed until audible PCM arrives.
 """
 from __future__ import annotations
 
 import logging
+import sys
 import threading
 import time
 from collections import deque
@@ -67,21 +41,13 @@ MAX_QUEUE_CHUNKS = 50
 # Allow the final BlackHole samples to clear the return audio path after
 # the remote microphone writer exits. Never buffer them for later playback.
 MIC_RETURN_TAIL_S = 0.35
+OUTPUT_IDLE_S = 3.0
+OUTPUT_RETRY_S = 3.0
+PLAYBACK_THREAD = "iss-playback"
 
 
 class AudioSink:
-    """sounddevice OutputStream + thread-safe jitter buffer.
-
-    Lifecycle: construct → `start()` → `feed()` from any thread →
-    `stop()` once. `feed()` and the PortAudio callback are both safe
-    to call concurrently; the render thread doesn't touch this class
-    at all.
-
-    Construct lazily — instantiating `AudioSink` opens the OS sound
-    device, which can fail (no default device, all devices in
-    exclusive use, etc). Callers should catch the exception and
-    proceed silently if audio playback isn't critical.
-    """
+    """One local output stream at a time, owned by the playback worker."""
 
     def __init__(
         self,
@@ -90,21 +56,23 @@ class AudioSink:
         blocksize: int = DEFAULT_BLOCKSIZE,
         jitter_target_s: float = JITTER_TARGET_S,
         slack_late_s: float = SLACK_LATE_S,
+        idle_timeout_s: float = OUTPUT_IDLE_S,
     ) -> None:
-        # Import here so a missing/broken sounddevice install fails at
-        # AudioSink() construction (caught by frontend) rather than at
-        # module import time (which would break `iss --headless` too).
-        import sounddevice as sd
-
-        self._sd = sd
         self._sr = sample_rate
         self._ch = channels
-        self._jitter_s = jitter_target_s
-        self._slack_late_s = slack_late_s
+        self._blocksize = blocksize
+        self._max_age = jitter_target_s + slack_late_s
+        self._idle_timeout = idle_timeout_s
 
         self._queue: deque[tuple[float, np.ndarray]] = deque()
-        self._lock = threading.Lock()
+        self._condition = threading.Condition()
+        self._worker: Optional[threading.Thread] = None
+        self._muted = False
+        self._closed = False
+        self._release_stream = False
+        self._stream_finished = False
         self._play_after = 0.0
+        self._last_sound = float("-inf")
         # In-flight chunk being drained across multiple callbacks.
         self._head: Optional[np.ndarray] = None
         self._head_off = 0
@@ -120,39 +88,37 @@ class AudioSink:
         # sent decoded-near-zero filler" from "Apple sent real sound."
         self._peak = 0.0
 
-        self._stream = sd.OutputStream(
-            samplerate=sample_rate,
-            channels=channels,
-            dtype="float32",
-            blocksize=blocksize,
-            latency="low",
-            callback=self._cb,
-        )
-        self._started = False
-        self._closed = False
-
-    # -- public API --------------------------------------------------
-
     def start(self) -> None:
-        """Open the device + begin pulling. Idempotent."""
-        if not self._started and not self._closed:
-            self._stream.start()
-            self._started = True
-            log.info(
-                "audio sink started: %d Hz × %d ch, %.0f ms jitter target",
-                self._sr, self._ch, self._jitter_s * 1000,
-            )
+        """Start the controller without opening a device."""
+        with self._condition:
+            if self._worker is None and not self._closed:
+                worker = threading.Thread(target=self._run, name=PLAYBACK_THREAD, daemon=True)
+                worker.start()
+                self._worker = worker
+
+    def _clear_queue(self) -> None:
+        self._queue.clear()
+        self._head = None
+        self._head_off = 0
+
+    def set_muted(self, muted: bool) -> None:
+        with self._condition:
+            self._muted = muted
+            if muted:
+                self._clear_queue()
+                self._release_stream = True
+            self._condition.notify()
 
     def set_microphone_sharing(self, active: bool) -> None:
-        """Half duplex for the paired viewer, independent of manual mute."""
-        with self._lock:
+        """Pause remote playback while forwarding the local microphone."""
+        with self._condition:
             if active:
                 self._play_after = float("inf")
-                self._queue.clear()
-                self._head = None
-                self._head_off = 0
+                self._clear_queue()
+                self._release_stream = True
             elif self._play_after == float("inf"):
                 self._play_after = time.monotonic() + MIC_RETURN_TAIL_S
+            self._condition.notify()
 
     def feed(self, pcm: np.ndarray) -> None:
         """Push one decoded PCM chunk. Called from the proxy's audio
@@ -161,10 +127,7 @@ class AudioSink:
         Accepts `(N, 2)` float32 stereo. Anything else is reshaped if
         possible, dropped if not.
         """
-        if pcm is None or pcm.size == 0 or self._closed:
-            return
-        now = time.monotonic()
-        if now < self._play_after:
+        if pcm is None or pcm.size == 0:
             return
         # Be liberal in what we accept: a (N,) mono array gets
         # duplicated, a (N, 1) array too. Anything else is dropped.
@@ -189,44 +152,125 @@ class AudioSink:
             return
 
         chunk_peak = float(np.abs(pcm).max())
-        with self._lock:
-            if now < self._play_after or self._closed:
+        with self._condition:
+            now = time.monotonic()
+            if self._closed or self._muted or now < self._play_after:
                 return
             if len(self._queue) >= MAX_QUEUE_CHUNKS:
                 self._queue.popleft()
             self._queue.append((now, pcm))
+            self._last_sound = now
+            self._condition.notify()
             self._feed_count += 1
             if chunk_peak > self._peak:
                 self._peak = chunk_peak
 
     def stop(self) -> None:
-        """Stop playback + close the device. Idempotent + safe in
-        teardown after `start()` was never called."""
-        if self._closed:
+        """Release the playback stream when the viewer disconnects."""
+        with self._condition:
+            if self._closed:
+                return
+            self._closed = True
+            self._clear_queue()
+            self._condition.notify()
+            worker = self._worker
+        if worker is None:
             return
-        self._closed = True
-        try:
-            if self._started:
-                self._stream.stop()
-            self._stream.close()
-        except Exception as e:
-            log.debug("audio sink stop: %s", e)
-        with self._lock:
-            self._queue.clear()
-            self._head = None
-            self._head_off = 0
-            feed = self._feed_count
-            played = self._frames_played
-            silence = self._frames_silence
-            peak = self._peak
-        total = played + silence
-        ratio = (silence / total) if total else 0.0
-        peak_db = 20.0 * float(np.log10(peak)) if peak > 0 else -120.0
+        worker.join(timeout=2.0)
+        if worker.is_alive():
+            log.warning("audio playback cleanup is waiting for the device")
+            return
+        total = self._frames_played + self._frames_silence
+        underflow = self._frames_silence / total if total else 0.0
+        peak_db = 20.0 * float(np.log10(self._peak)) if self._peak > 0 else -120.0
         log.info(
             "audio sink stopped: %d feeds, %d frames played "
-            "(%d underflow %.1f%%, peak=%.1f dBFS)",
-            feed, played, silence, ratio * 100.0, peak_db,
+            "(%.1f%% silence, peak=%.1f dBFS)",
+            self._feed_count, self._frames_played, underflow * 100.0, peak_db,
         )
+
+    def _finished(self) -> None:
+        with self._condition:
+            self._stream_finished = True
+            self._condition.notify()
+
+    def _close_stream(self, stream) -> None:
+        try:
+            stream.abort(ignore_errors=False)
+        except Exception:
+            log.debug("audio output abort failed", exc_info=True)
+        try:
+            stream.close(ignore_errors=False)
+        except Exception:
+            log.warning("audio output close failed", exc_info=True)
+        finally:
+            # Samples buffered by the next feed can stay, but never replay
+            # a partially drained chunk from the previous stream.
+            with self._condition:
+                self._head = None
+                self._head_off = 0
+
+    def _run(self) -> None:
+        stream = None
+        retry_at = 0.0
+        try:
+            while True:
+                with self._condition:
+                    if self._closed:
+                        return
+                    now = time.monotonic()
+                    blocked = self._muted or now < self._play_after
+                    inactive = now - self._last_sound >= self._idle_timeout
+                    release = self._release_stream or self._stream_finished
+                    if stream is not None and self._stream_finished:
+                        retry_at = now + OUTPUT_RETRY_S
+                    self._release_stream = False
+                    self._stream_finished = False
+                    if stream is not None:
+                        if not (blocked or inactive or release):
+                            self._condition.wait(self._last_sound + self._idle_timeout - now)
+                            continue
+                    else:
+                        fresh = self._queue and now - self._queue[-1][0] <= self._max_age
+                        if blocked or inactive or not fresh:
+                            self._condition.wait()
+                            continue
+                        if now < retry_at:
+                            self._condition.wait(retry_at - now)
+                            continue
+
+                # Core Audio calls can block. Keep them outside the lock and
+                # off both the RX and window threads.
+                if stream is not None:
+                    self._close_stream(stream)
+                    stream = None
+                    continue
+
+                try:
+                    import sounddevice as sd
+
+                    stream = sd.OutputStream(
+                        samplerate=self._sr,
+                        channels=self._ch,
+                        dtype="float32",
+                        blocksize=self._blocksize,
+                        latency="low",
+                        callback=self._cb,
+                        finished_callback=self._finished,
+                    )
+                    with self._condition:
+                        canceled = self._closed or self._release_stream
+                    if not canceled:
+                        stream.start()
+                except Exception as exc:
+                    log.warning("audio output unavailable: %s", exc)
+                    if stream is not None:
+                        self._close_stream(stream)
+                        stream = None
+                    retry_at = time.monotonic() + OUTPUT_RETRY_S
+        finally:
+            if stream is not None:
+                self._close_stream(stream)
 
     # -- PortAudio callback (RT thread) ------------------------------
 
@@ -246,11 +290,9 @@ class AudioSink:
         # keeps a network or thread stall from playing ancient audio
         # half a second behind the video once it recovers.
         now = time.monotonic()
-        cutoff = now - (self._jitter_s + self._slack_late_s)
-        with self._lock:
-            # Clearing a partial head on mic start and draining it here
-            # must be mutually exclusive, including during NumPy copies.
-            if now < self._play_after:
+        cutoff = now - self._max_age
+        with self._condition:
+            if self._closed or self._muted or self._release_stream or now < self._play_after:
                 outdata.fill(0.0)
                 self._frames_silence += frames
                 return
@@ -282,29 +324,24 @@ class AudioSink:
         self._frames_played += idx
 
 
-def make_audio_sink() -> Optional[AudioSink]:
-    """Open an `AudioSink` with sensible defaults, or return `None` if
-    the OS doesn't have a usable sound device. Callers should treat
-    `None` as "audio playback off, video continues" — every other
-    audio failure (decoder unavailable, sound API not installed) is
-    already handled non-fatally elsewhere in the stack.
-    """
-    sink: Optional[AudioSink] = None
+def make_audio_sink() -> AudioSink:
+    sink = AudioSink()
+    sink.start()
+    return sink
+
+
+def terminate_audio_before_process_exit() -> None:
+    """Run the bundled sounddevice cleanup before the CLI uses os._exit."""
+    sd = sys.modules.get("sounddevice")
+    if sd is None:
+        return
+    if any(thread.name in (PLAYBACK_THREAD, "iss-mic") for thread in threading.enumerate()):
+        log.warning("audio worker is still exiting; skipping PortAudio termination")
+        return
     try:
-        sink = AudioSink()
-        sink.start()
-        return sink
-    except ImportError as e:
-        log.warning(
-            "sounddevice not installed; audio playback disabled (%s)", e,
-        )
-    except Exception as e:
-        log.warning("audio sink init failed; audio playback disabled: %s", e)
-    # If `AudioSink()` constructed the OutputStream but `start()`
-    # raised, close the device — otherwise we leak it until GC.
-    if sink is not None:
-        sink.stop()
-    return None
+        sd._exit_handler()
+    except Exception:
+        log.warning("PortAudio termination failed", exc_info=True)
 
 
-__all__ = ["AudioSink", "make_audio_sink"]
+__all__ = ["AudioSink", "make_audio_sink", "terminate_audio_before_process_exit"]

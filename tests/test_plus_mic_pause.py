@@ -14,12 +14,17 @@ from isharescreen.frontend.desktop import audio_sink
 def playback(monkeypatch):
     clock = SimpleNamespace(now=10.0)
     monkeypatch.setattr(audio_sink, "time", SimpleNamespace(monotonic=lambda: clock.now))
-    stream = Mock()
-    monkeypatch.setitem(sys.modules, "sounddevice", SimpleNamespace(OutputStream=stream))
-    # Make normal jitter expiry too long to hide any replay bugs.
+    # Exercise PCM gating directly. The worker lifecycle and its asynchronous
+    # device release are covered separately by test_plus_audio_lifecycle.py.
     sink = audio_sink.AudioSink(jitter_target_s=60.0)
-    callback = stream.call_args.kwargs["callback"]
-    sink.start()
+    callback = sink._cb
+
+    def share(active):
+        sink.set_microphone_sharing(active)
+        if active:
+            # The worker clears this signal when it releases the old stream.
+            with sink._condition:
+                sink._release_stream = False
 
     def feed(value, frames=4):
         sink.feed(np.full((frames, 2), value, dtype=np.float32))
@@ -31,7 +36,7 @@ def playback(monkeypatch):
         np.testing.assert_array_equal(out, np.full_like(out, expected))
 
     try:
-        yield clock, sink.set_microphone_sharing, feed, pull
+        yield clock, share, feed, pull
     finally:
         sink.stop()
 
