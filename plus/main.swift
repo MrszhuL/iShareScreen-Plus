@@ -26,7 +26,7 @@ class Delegate:NSObject, NSApplicationDelegate,NSWindowDelegate {
         wm.addItem(withTitle:"最小化",action:#selector(NSWindow.performMiniaturize(_:)),keyEquivalent:"m")
         wm.addItem(withTitle:"关闭",action:#selector(NSWindow.performClose(_:)),keyEquivalent:"w")
         app.mainMenu=menu
-        window=NSWindow(contentRect:NSRect(x:0,y:0,width:478,height:451),styleMask:[.titled,.closable,.miniaturizable],backing:.buffered,defer:false)
+        window=NSWindow(contentRect:NSRect(origin:.zero,size:Root.contentSize),styleMask:[.titled,.closable,.miniaturizable],backing:.buffered,defer:false)
         window.title="iShareScreen Plus"
         window.titlebarAppearsTransparent=true
         window.delegate=self
@@ -78,6 +78,7 @@ class Delegate:NSObject, NSApplicationDelegate,NSWindowDelegate {
                 DispatchQueue.main.asyncAfter(deadline:.now()+0.55) { self.render("settings")
                     self.client.page=false
                     self.client.phase = .active
+                    self.client.presentedFPS = Double(self.client.frameLimit) - 0.2
                     self.client.hw=true
                     self.client.rate=50000
                     self.client.assist=true
@@ -103,6 +104,7 @@ class Delegate:NSObject, NSApplicationDelegate,NSWindowDelegate {
     #endif
     @objc func openPanel(){
         guard let window else{return}
+        client.refreshFrameLimit()
         client.trust=AXIsProcessTrusted()
         gear.isEnabled = client.phase == .idle
         window.makeKeyAndOrderFront(nil)

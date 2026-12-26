@@ -42,6 +42,8 @@ jobs:
           fi
           /usr/bin/swiftc -typecheck plus/MicrophonePeer.swift
           ./build-app.sh
+          .venv/bin/python -B -m unittest discover -s tests -p "test_plus_pointer.py"
+          .venv/bin/python -B -m unittest discover -s tests -p "test_plus_pacing.py"
           mkdir native
           ditto "build/iShareScreen Plus.app" "native/iShareScreen Plus.app"
           cp build/ScreenSession-universal-slice native/
@@ -71,7 +73,7 @@ jobs:
         with:
           name: universal
           path: |
-            release/iShareScreen-Plus-1.0.11-macOS-Universal.zip
+            release/iShareScreen-Plus-1.0.14-macOS-Universal.zip
             release/SHA256SUMS.txt
   validate:
     needs: assemble
@@ -89,9 +91,9 @@ jobs:
       - name: Test downloaded archive on native architecture
         run: |
           shasum -a 256 -c SHA256SUMS.txt
-          ditto -x -k iShareScreen-Plus-1.0.11-macOS-Universal.zip test
+          ditto -x -k iShareScreen-Plus-1.0.14-macOS-Universal.zip test
           app="test/iShareScreen Plus.app"
-          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")" = "1.0.11"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")" = "1.0.14"
           codesign --verify --deep --strict "$app"
           lipo "$app/Contents/MacOS/iShareScreen Plus" -verify_arch x86_64 arm64
           lipo "$app/Contents/MacOS/ScreenSession" -verify_arch x86_64 arm64
@@ -118,6 +120,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create v1.0.11 iShareScreen-Plus-1.0.11-macOS-Universal.zip SHA256SUMS.txt \
-            --target "$GITHUB_SHA" --title "iShareScreen Plus 1.0.11 · macOS Universal" \
+          gh release create v1.0.14 iShareScreen-Plus-1.0.14-macOS-Universal.zip SHA256SUMS.txt \
+            --target "$GITHUB_SHA" --title "iShareScreen Plus 1.0.14 · macOS Universal" \
             --notes-file plus/universal-release.md

@@ -19,6 +19,7 @@ import CoreFoundation as CF
 import glfw
 import objc
 import scrolling
+from display_rate import DisplayRate
 import motion
 import pointer_guard
 from wake import ScreenRecovery, request_refresh
@@ -367,6 +368,7 @@ class Bridge:
         self.items = {}
         for key, title in [
             ("panel", "连接面板…"),
+            ("fps", "帧率上限"),
             ("refresh", "刷新远程画面"),
             ("reconnect", "重新连接…"),
             ("status", "正在连接同步服务…"),
@@ -423,6 +425,7 @@ class Bridge:
             if key in ("keyboard", "clip", "keys", "smooth", "responsive"):
                 i.setState_(int(self.shortcuts.enabled if key=="keys" else getattr(self,key)))
 
+        self.display_rate = DisplayRate(self.session, self.items["fps"], self.target)
         speeds = A.NSMenu.alloc().initWithTitle_("上下滚动速度")
         speeds.setAutoenablesItems_(False)
         self.items["vertical"].setSubmenu_(speeds)
@@ -860,6 +863,12 @@ class Bridge:
             self.voice_confirmed = False
 
     def command(self, key, paths=None):
+        if key.startswith("fps"):
+            try:
+                self.display_rate.select(int(key[3:]))
+            except (OSError, ValueError):
+                self.message("帧率设置保存失败，保留当前上限")
+            return
         if key == "dictate":
             if not self.voice or not getattr(self, "voice_confirmed", False):
                 self.message("请先通过窗口右上角的按钮开启麦克风")
@@ -1278,6 +1287,7 @@ class Bridge:
                 self.consumed.clear()
         try:
             self.route_tick(active, now)
+            self.display_rate.tick(now)
             while not self.from_peer.empty():
                 self.update(*self.from_peer.get_nowait())
             self.check_picture(active, now)

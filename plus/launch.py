@@ -96,6 +96,9 @@ def connect():
                 try:
                     d=s._decoder
                     record=dict(relay.stats)
+                    record.update(fps_cap=getattr(s,"_plus_fps_limit",60),
+                                  fps_actual=getattr(s,"_plus_actual_fps",0),
+                                  presented=getattr(s,"_plus_presented",0))
                     estimator = getattr(s._rctl, 'estimator', None)
                     transit = getattr(estimator, 'transit', None)
                     if transit is not None:
@@ -147,7 +150,7 @@ def connect():
             active.setdefault("first", round(t-started,3))
             active['time']=t
             rate=getattr(self._rctl,'last_bwe',0) or 0
-            print("iss-live",int(active['hw']),rate,int(relay.stats.get('assist',False)),self._video_q.qsize(),*self.canvas_dims,flush=True)
+            print("iss-live",int(active['hw']),rate,int(relay.stats.get('assist',False)),self._video_q.qsize(),*self.canvas_dims,getattr(self,"_plus_actual_fps",0),flush=True)
         return tile
     Session.get_frame=get
     VTHevcDecoder._build_session_locked=report_hw
@@ -159,6 +162,6 @@ if sys.argv[1]=='--self-test':
 elif sys.argv[1]=='--runtime-test':
     check(window=False)
 elif sys.argv[1]=='--version':
-    print('iShareScreen Plus 1.0.11 · macOS 15+')
+    print('iShareScreen Plus 1.0.14 · macOS 15+')
 else:
     raise SystemExit(connect())

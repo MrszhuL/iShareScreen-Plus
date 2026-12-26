@@ -71,6 +71,21 @@ struct Home:View {
             VStack(spacing:0){
                 DetailRow(icon:"display",name:"共享画面",value:model.size+"   ·   "+(live ? (model.hw ? "HEVC 硬解" : "HEVC") : "HEVC"))
                 Divider().padding(.leading,46)
+                HStack(spacing:11) {
+                    Image(systemName:"film.stack").font(.system(size:14,weight:.medium)).foregroundStyle(blue).frame(width:20)
+                    Text("帧率上限").font(.system(size:13,weight:.medium))
+                    Spacer()
+                    if live {
+                        Text(model.presentedFPS.map { String(format:"实际 %.1f FPS", $0) } ?? "实际 — FPS")
+                            .font(.system(size:12)).foregroundStyle(.secondary).monospacedDigit()
+                            .help("本机每秒提交显示的画面数，画面静止时会降低。")
+                    }
+                    Picker("帧率上限", selection: Binding(get:{ model.frameLimit }, set:model.setFrameLimit)) {
+                        ForEach(frameLimits,id:\.self) { fps in Text("\(fps) FPS").tag(fps) }
+                    }
+                    .labelsHidden().pickerStyle(.menu).controlSize(.small).frame(width:88)
+                }.padding(.horizontal,15).frame(height:40)
+                Divider().padding(.leading,46)
                 DetailRow(icon:"gauge.with.dots.needle.67percent",name:"目标码率",value:live && model.rate>0 ? String(format:"%.1f Mbps", Double(model.rate)/1000) : "18 – 65 Mbps")
                 Divider().padding(.leading,46)
                 DetailRow(icon:"point.3.connected.trianglepath.dotted",name:"传输方式",value:live ? (model.assist ? "SSH 双路启动" : (model.reliable ? (model.burst ? "SSH 画面与操作分离" : "SSH 可靠传输") : "直连")) : (model.reliable ? (model.burst ? "SSH 双路传输" : "SSH 可靠传输") : "直连"))
@@ -113,6 +128,11 @@ struct Home:View {
                     .contentShape(Rectangle())
                 }.buttonStyle(.plain).disabled(model.phase == .stopping).keyboardShortcut(.defaultAction)
             }.padding(.top,7)
+        }
+        .alert("无法保存帧率上限", isPresented: $model.frameLimitSaveFailed) {
+            Button("好", role: .cancel) {}
+        } message: {
+            Text("已保留原设置。请检查本机应用支持目录的写入权限。")
         }
     }
 }
@@ -160,6 +180,7 @@ struct Panel:View {
     }
 }
 struct Root:View {
+    static let contentSize = CGSize(width:478, height:492)
     @ObservedObject var model:Client
     var body:some View {
         VStack(spacing:0) {
@@ -169,7 +190,7 @@ struct Root:View {
             }
         }
         .padding(.horizontal,22).padding(.top,10).padding(.bottom,20)
-        .frame(width:478,height:451)
+        .frame(width:Self.contentSize.width, height:Self.contentSize.height)
         .background(Color(nsColor:.windowBackgroundColor))
     }
 }

@@ -6,6 +6,7 @@ let support = FileManager.default.homeDirectoryForCurrentUser.appendingPathCompo
 let worker = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/ScreenSession")
 let prefs = UserDefaults.standard
 let speeds = [50,60,70,75,80,85,90,95,100]
+let frameLimits = [15,24,30,45,60,90,120]
 let fm = FileManager.default
 
 enum Phase {case idle, starting, active, stopping}
@@ -15,6 +16,10 @@ final class Client: ObservableObject {
     @Published var alertText = ""
     @Published var progress = ""
     @Published var speed = 80
+    @Published private(set) var frameLimit = 60
+    @Published var presentedFPS: Double?
+    @Published var frameLimitSaveFailed = false
+    private let frameLimitURL = support.appendingPathComponent("frame-limit.txt")
     @Published var reliable = true
     @Published var burst = true
     @Published var hw = false
@@ -43,6 +48,30 @@ final class Client: ObservableObject {
     init() {
         prefs.register(defaults:["keys":true,"smooth":true,"quick":true,"clip":true,"ime":true])
         reload()
+        refreshFrameLimit()
+    }
+    func refreshFrameLimit() {
+        // The remote window can change this preference while the panel is hidden.
+        let value: Int
+        do {
+            let raw = try String(contentsOf: frameLimitURL, encoding: .ascii)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            value = frameLimits.first(where: { String($0) == raw }) ?? 60
+        } catch {
+            guard !fm.fileExists(atPath: frameLimitURL.path) else { return }
+            value = 60
+        }
+        if frameLimit != value { frameLimit = value }
+    }
+    func setFrameLimit(_ value: Int) {
+        guard frameLimits.contains(value) else { return }
+        do {
+            try fm.createDirectory(at: support, withIntermediateDirectories: true, attributes: [.posixPermissions:0o700])
+            try Data(String(value).utf8).write(to: frameLimitURL, options: .atomic)
+            frameLimit = value
+        } catch {
+            frameLimitSaveFailed = true
+        }
     }
     func reload(){
         if fm.fileExists(atPath:support.appendingPathComponent("initialized").path) {
@@ -111,6 +140,7 @@ final class Client: ObservableObject {
         syncOn=false
         syncFailed=false
         rate=0
+        presentedFPS=nil
         stopURL=support.appendingPathComponent("end-\(UUID().uuidString)")
         let v=Process(), pipe=Pipe()
         viewer=v
@@ -173,7 +203,10 @@ final class Client: ObservableObject {
         }
         if line.hasPrefix("iss-sync ") {syncOn=line.hasSuffix(" 1");syncFailed = !syncOn;return}
         let a=line.split(separator:" ")
-        guard a.count==7,a[0]=="iss-live" else{return}
+        guard (7...8).contains(a.count),a[0]=="iss-live" else{return}
+        let fps = a.count == 8 ? Double(a[7]) : nil
+        presentedFPS = fps.flatMap { $0.isFinite && $0 >= 0 ? $0 : nil }
+        refreshFrameLimit()
         hw=a[1]=="1";rate=Int(a[2]) ?? 0;assist=a[3]=="1";backlog=Int(a[4]) ?? 0
         size="\(a[5]) × \(a[6])"
         if phase == .starting {phase = .active;didConnect?()}

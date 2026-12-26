@@ -48,7 +48,51 @@ _FRESH_TILE_WAIT_S = 0.005
 _NATIVE_TILE_WAIT_S = 1 / 60
 
 
-def _wait_for_tile(session, native: bool, pending_present: bool, next_present_t: float):
+class _PlusFramePacer:
+    """Pace consumption of the decoder's latest slots, never the event loop."""
+
+    def __init__(self, session):
+        self.session = session
+        self.limit = 0
+        self.last = None
+        self.due = 0.0
+        self.deferred = False
+        self.uploaded = False
+        self.refresh()
+
+    def refresh(self):
+        limit = getattr(self.session, "_plus_fps_limit", 60)
+        if type(limit) is not int or limit not in (15, 24, 30, 45, 60, 90, 120):
+            limit = 60
+        if limit != self.limit:
+            self.limit = limit
+            self.interval = 1.0 / limit
+            self.due = 0.0 if self.last is None else self.last + self.interval
+
+    def ready(self):
+        # A menu action can also change the cap inside wait_events_timeout.
+        self.refresh()
+        self.deferred = time.monotonic() < self.due
+        return not self.deferred
+
+    def presented(self):
+        now = time.monotonic()
+        session = self.session
+        session._plus_presented = getattr(session, "_plus_presented", 0) + 1
+        self.uploaded = False
+        # Preserve the phase across small scheduler overruns, without building
+        # up credit for a burst after a stall, a hidden window or a still image.
+        if self.last is None or now < self.due or now - self.due >= self.interval:
+            self.due = now + self.interval
+        else:
+            self.due = max(self.due + self.interval, now + self.interval * 0.9)
+        self.last = now
+
+
+def _wait_for_tile(session, native: bool, pending_present: bool, next_present_t: float,
+                   pacer=None):
+    if pacer is not None:
+        pacer.refresh()
     if session.wait_for_fresh_tile(timeout=0):
         return
     # The native viewer gets an immediate GLFW wakeup from both Cocoa input
@@ -56,6 +100,13 @@ def _wait_for_tile(session, native: bool, pending_present: bool, next_present_t:
     wait = _NATIVE_TILE_WAIT_S if native else _FRESH_TILE_WAIT_S
     if pending_present:
         wait = min(wait, max(0.0001, next_present_t - time.monotonic()))
+    if pacer is not None and pacer.deferred:
+        # A wakeup may already have been consumed while the cap was active.
+        # Revisit the decoder slot at the deadline even if no more frames come.
+        remaining = pacer.due - time.monotonic()
+        if remaining <= 0:
+            return
+        wait = min(wait, max(0.0001, remaining))
     glfw.wait_events_timeout(wait)
     if native:
         # Consume the wakeup *before* draining the latest slot. Otherwise
@@ -1057,7 +1108,7 @@ def _run_viewer(
                     except Exception:
                         pass
                 renderer.draw(target.create_view(), target.width, target.height)
-                _submitted[0] = True
+                _draw_submitted()
             except Exception as e:
                 m = str(e)
                 if "device is lost" in m.lower() or "Validation Error" in m:
@@ -1094,6 +1145,14 @@ def _run_viewer(
     _crop_applied: list = [display < 0]  # --display crop latched once layout lands
 
     _submitted = [False]
+    pacer = _PlusFramePacer(session) if os.environ.get("ISS_MINI_DESKTOP") == "1" else None
+
+    def _draw_submitted():
+        _submitted[0] = True
+        # A cursor-only redraw, an expose or another window sharing these
+        # textures does not represent another new frame.
+        if pacer is not None and pacer.uploaded:
+            pacer.presented()
 
     def draw_callback():
         try:
@@ -1198,7 +1257,7 @@ def _run_viewer(
                     num_tiles, slot_h, renderer._dbg_uv, dict(renderer._dbg_tiles),
                 )
             renderer.draw(target.create_view(), target.width, target.height)
-            _submitted[0] = True
+            _draw_submitted()
         except Exception as e:
             msg = str(e)
             if "device is lost" in msg.lower() or "Validation Error" in msg:
@@ -1407,6 +1466,8 @@ def _run_viewer(
         slot_h = canvas_h // num_tiles if num_tiles else canvas_h
         slot_h_resolved = False
         first_seen = [False] * num_tiles
+        if pacer is not None:
+            pacer.uploaded = False
         renderer.resize(canvas_w, canvas_h, force=True)
         renderer.expect_tiles(num_tiles)
         # In the default single-monitor/auto mode, a layout gap may first
@@ -1581,11 +1642,14 @@ def _run_viewer(
                     _alive.append(sv)
             secondaries[:] = _alive
 
-        _wait_for_tile(session, native_video is not None, pending_present, next_present_t)
+        _wait_for_tile(session, native_video is not None,
+                       pending_present and any(first_seen), next_present_t, pacer)
 
-        # Drain fresh decoded frames + upload.
+        # VT retains the most recent frame until get_frame consumes it. When
+        # early, leave it there so newer publications replace it without a queue.
         any_fresh = False
-        for ti in range(num_tiles):
+        drain = pacer is None or pacer.ready()
+        for ti in range(num_tiles if drain else 0):
             tf = session.get_frame(ti)
             if tf is None:
                 continue
@@ -1603,6 +1667,8 @@ def _run_viewer(
                 if (num_tiles == 1 and not secondaries and _view_crop[0] is None
                         and (tf.width, tf.height) == (canvas_w, canvas_h)
                         and native_video.show(tf)):
+                    if pacer is not None:
+                        pacer.presented()
                     continue
                 # Always re-use this frame if the native path becomes unavailable.
                 native_video.close()
@@ -1616,6 +1682,11 @@ def _run_viewer(
             renderer.upload_tile(ti, tf, slot_h)
             any_fresh = True
 
+        if pacer is not None and any_fresh:
+            pacer.uploaded = True
+            # Video is paced before upload. The separate redraw timer is for
+            # the cursor and must not cap a 90/120 fps stream at 60 fps.
+            next_present_t = 0.0
         pending_present |= any_fresh
         pending_uploads |= any_fresh
         _submitted[0] = False
@@ -1635,15 +1706,7 @@ def _run_viewer(
             attempted_draw = True
             pending_present = False
             now_present = time.monotonic()
-            if os.environ.get("ISS_MINI_DESKTOP") == "1":
-                # Absorb small timer overruns without collecting a backlog
-                # of presentation credits during idle or network stalls.
-                next_present_t = max(next_present_t + present_interval,
-                                     now_present + present_interval * 0.90)
-                if next_present_t < now_present or next_present_t > now_present + present_interval:
-                    next_present_t = now_present + present_interval
-            else:
-                next_present_t = now_present + present_interval
+            next_present_t = now_present + present_interval
             if display_all:
                 # Draw each window with its own crop. Every draw callback
                 # (primary draw_callback and each secondary draw2) self-asserts
@@ -1661,6 +1724,11 @@ def _run_viewer(
         # only when the surface was hidden and no draw callback ran.
         if attempted_draw and pending_uploads and not _submitted[0]:
             device.queue.submit([])
+        if attempted_draw and pacer is not None and pacer.uploaded:
+            # Hidden surfaces may skip the callback. A queue flush alone isn't
+            # a presentation. Retry the last image, even if the desktop froze.
+            pending_present = True
+            next_present_t = pacer.due = time.monotonic() + max(1 / 30, pacer.interval)
         if _submitted[0] or attempted_draw:
             pending_uploads = False
 
