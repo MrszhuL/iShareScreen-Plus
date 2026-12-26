@@ -132,6 +132,8 @@ FUNCTIONS = (
 SYMBOLS.update({k: 0xFFBE + i for i, k in enumerate(FUNCTIONS)})
 EVENTS = (Q.kCGEventKeyDown, Q.kCGEventKeyUp, Q.kCGEventFlagsChanged)
 TAP_MASK = sum(1 << int(t) for t in EVENTS)
+CONTROL_KEYS = (59, 62)  # kVK_Control, kVK_RightControl
+CONTROL_TAP_NS = 500_000_000
 
 
 class Shortcuts:
@@ -145,6 +147,42 @@ class Shortcuts:
         self.enabled = True
         self.retry = 0.0
         self.state = "idle"
+        self._control_press = None
+        self._control_release = None
+        self._hidden_control = None
+
+    def cancel_control_tap(self):
+        # A mouse click or chord invalidates a first tap. If a second press
+        # was already filtered, still pair it with its physical release.
+        self._control_press = self._control_release = None
+
+    def _filter_control(self, event, previous, flags):
+        """Filter only the second Control tap locally, after remote sync."""
+        code = Q.CGEventGetIntegerValueField(event, Q.kCGKeyboardEventKeycode)
+        press, released = self._control_press, self._control_release
+        self.cancel_control_tap()
+        if getattr(self.owner, "locked", None) is not False:
+            self._hidden_control = None
+            return False
+        if code == self._hidden_control:
+            self._hidden_control = None
+            return True
+        if code not in CONTROL_KEYS or self.down or self._hidden_control is not None:
+            return False
+        if Q.CGEventGetFlags(event) & Q.kCGEventFlagMaskSecondaryFn:
+            return False
+        # Use the event's original timestamp so a busy UI cannot turn slow
+        # physical presses into a double tap when it drains its event queue.
+        now = Q.CGEventGetTimestamp(event)
+        if previous == 0 and flags == CTRL:
+            if released is not None and 0 <= now - released <= CONTROL_TAP_NS:
+                self._hidden_control = code
+                return True
+            self._control_press = (code, now)
+        elif previous == CTRL and not flags and press and press[0] == code:
+            if 0 <= now - press[1] <= CONTROL_TAP_NS:
+                self._control_release = now
+        return False
 
     def eligible(self):
         o = self.owner
@@ -180,6 +218,8 @@ class Shortcuts:
                 self.mods |= mask
 
     def release(self):
+        self.cancel_control_tap()
+        self._hidden_control = None
         down, self.down = self.down, {}
         for sym in reversed(list(down.values())):
             if sym:
@@ -187,6 +227,7 @@ class Shortcuts:
         self.sync(0)
 
     def key(self, code, flags, press, repeat=False, local=False):
+        self.cancel_control_tap()
         flags &= MASK
         if not press:
             if code not in self.down:
@@ -243,13 +284,20 @@ class Shortcuts:
             if not self.eligible():
                 if self.down or self.mods:
                     self.release()
+                else:
+                    self.cancel_control_tap()
+                    self._hidden_control = None
                 return event
             flags = int(Q.CGEventGetFlags(event)) & MASK
             if kind == Q.kCGEventFlagsChanged:
                 # Keep the real modifier lifetime for Cmd-Tab cycling, Shift
                 # selections, modifier-click and Ctrl-arrow navigation.
+                previous = self.mods
                 self.sync(flags)
+                if self._filter_control(event, previous, flags):
+                    return None
                 return event
+            self.cancel_control_tap()
             if kind == Q.kCGEventKeyUp and not self.down:
                 return event
             # Bare letters are composed in the existing text/IME callbacks.
@@ -288,6 +336,9 @@ class Shortcuts:
         self.state = "idle"
 
     def update(self, now):
+        if getattr(self.owner, "locked", None) is not False:
+            self.cancel_control_tap()
+            self._hidden_control = None
         if not self.eligible():
             if self.port or self.down or self.mods:
                 self.close()

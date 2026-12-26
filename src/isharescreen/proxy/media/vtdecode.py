@@ -64,11 +64,25 @@ def available() -> bool:
     return _VT_OK
 
 
+@dataclass(slots=True, frozen=True)
+class _NativeFrame:
+    """Hold the PyObjC buffer reference without a CPU lock or exported planes."""
+    buf: object
+    width: int
+    height: int
+
+    @property
+    def owner(self):
+        # The native display accepts both this frame and a mapped TileFrame
+        # via owner.buf, including already decoded frames during the switch.
+        return self
+
+
 @dataclass(slots=True)
 class _VTSlot:
     """Latest decoded `TileFrame` for one tile + a monotonic sequence so an
     out-of-order async callback can't replace a newer frame with an older one."""
-    frame: Optional[TileFrame] = None
+    frame: Optional[TileFrame | _NativeFrame] = None
     seq: int = 0
     good_count: int = 0
     last_evaluated_count: int = 0
@@ -164,6 +178,8 @@ class VTHevcDecoder:
         self._queue_wait_ms = 0.0
         self._inflight = 0
         self._pipeline = False
+        self._allow_nv12 = False
+        self._native_display = False
         self._output_lock = threading.Lock()
         self._peak_depth = 0
 
@@ -487,10 +503,18 @@ class VTHevcDecoder:
             except Exception as e:
                 log.debug("on_frame_published raised: %s", e)
 
-    def _cvbuf_to_tile(self, buf) -> Optional[TileFrame]:
-        if _Q.CVPixelBufferLockBaseAddress(buf, _LOCK_READONLY) != 0:
-            return None
-        lease = _PixelBufferLease(buf)
+    def set_native_display(self, enabled: bool) -> None:
+        """Opt in only after a full-frame native display has opened."""
+        self._native_display = enabled and self.num_tiles == 1
+
+    def frame_for_upload(self, frame: TileFrame | _NativeFrame) -> Optional[TileFrame]:
+        # The last native frame (and an in-flight callback) can outlive a
+        # switch to wgpu. Map those exact buffers, even on a static desktop.
+        if isinstance(frame, _NativeFrame):
+            return self._map_planes(frame.buf, frame.width, frame.height, _NV12_FMT)
+        return frame
+
+    def _cvbuf_to_tile(self, buf) -> Optional[TileFrame | _NativeFrame]:
         try:
             w = _Q.CVPixelBufferGetWidth(buf)
             h = _Q.CVPixelBufferGetHeight(buf)
@@ -503,6 +527,20 @@ class VTHevcDecoder:
                     self._fmt_warned = True
                     log.warning("VTHevcDecoder: unexpected output 0x%x", fmt)
                 return None
+            # AVSampleBufferDisplayLayer consumes the original pixel buffer.
+            # Locking it for CPU access can wait for the GPU on every frame.
+            if self._native_display and fmt == _NV12_FMT:
+                return _NativeFrame(buf, w, h)
+        except Exception as e:
+            log.debug("CVPixelBuffer metadata failed: %s", e)
+            return None
+        return self._map_planes(buf, w, h, fmt)
+
+    def _map_planes(self, buf, w, h, fmt) -> Optional[TileFrame]:
+        try:
+            if _Q.CVPixelBufferLockBaseAddress(buf, _LOCK_READONLY) != 0:
+                return None
+            lease = _PixelBufferLease(buf)
             uv_w = _Q.CVPixelBufferGetWidthOfPlane(buf, 1)
             y_rb = _Q.CVPixelBufferGetBytesPerRowOfPlane(buf, 0)
             uv_rb = _Q.CVPixelBufferGetBytesPerRowOfPlane(buf, 1)
@@ -534,7 +572,7 @@ class VTHevcDecoder:
 
     # -- consumer -----------------------------------------------------------
 
-    def get_frame(self, tile_idx: int) -> Optional[TileFrame]:
+    def get_frame(self, tile_idx: int) -> Optional[TileFrame | _NativeFrame]:
         slot = self._tiles[tile_idx]
         with slot.lock:
             frame = slot.frame

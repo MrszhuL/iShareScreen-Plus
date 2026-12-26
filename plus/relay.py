@@ -2,6 +2,7 @@
 in its original protocol. Only the delivery of the packets changes.
 """
 
+from concurrent.futures import CancelledError, ThreadPoolExecutor
 from pathlib import Path
 import os, socket, subprocess, shlex, struct, threading
 from transport import Link, SSH, DEST, HOST, LOGIN
@@ -101,28 +102,37 @@ class Media(Channel):
 
     def recv_batch(self):
         # A single read can contain many packets. Never wait for a second
-        # packet once the first is available. Keep incomplete tails for the
-        # next read and make exactly one copy of each complete datagram.
+        # packet once the first is available. Slice the incoming bytes directly
+        # unless a split packet or a previous recvfrom left buffered data.
         rx = self.rx
         while True:
+            if len(rx) >= 2 and len(rx) >= 2 + ((rx[0] << 8) | rx[1]):
+                data = bytes(rx)
+                rx.clear()
+            else:
+                data = self.io.recv(65536)
+                if not data:
+                    raise ConnectionError("Screen stream ended")
+                if rx:
+                    rx.extend(data)
+                    continue
             pos = 0
             result = []
-            while len(rx) - pos >= 2:
-                size = (rx[pos] << 8) | rx[pos + 1]
+            count = len(data)
+            while count - pos >= 2:
+                size = (data[pos] << 8) | data[pos + 1]
                 end = pos + size + 2
-                if end > len(rx):
+                if end > count:
                     break
-                result.append(bytes(memoryview(rx)[pos + 2:end]))
+                result.append(data[pos + 2:end])
                 pos = end
+            if pos < count:
+                rx.extend(data[pos:])
             if result:
-                del rx[:pos]
+                payload = pos - 2 * len(result)
                 self.frames += len(result)
-                self.bytes += pos - 2 * len(result)
-                return result, pos - 2 * len(result)
-            data = self.io.recv(65536)
-            if not data:
-                raise ConnectionError("Screen stream ended")
-            rx.extend(data)
+                self.bytes += payload
+                return result, payload
 
     def recvfrom(self, size):
         while True:
@@ -156,6 +166,42 @@ class Connections:
         return c
 
 
+def _open_master():
+    link = Link()
+    try:
+        link.open_master()
+        return link
+    except BaseException:
+        link.close()
+        raise
+
+
+def _close_ready(job):
+    if not job.cancelled() and job.exception() is None:
+        job.result().close()
+
+
+def _discard_pending(s):
+    # A cancelled window must not wait for SSH. Running jobs close their own
+    # links on completion, including those finishing after a new connection.
+    jobs = getattr(s, "_relay_jobs", {})
+    while jobs:
+        _, job = jobs.popitem()
+        if not job.cancel():
+            job.add_done_callback(_close_ready)
+
+
+def _take_master(s, port):
+    jobs = getattr(s, "_relay_jobs", {})
+    job = jobs.get(port)
+    if job is None:
+        return _open_master()
+    link = job.result()
+    if jobs.pop(port, None) is not job:
+        raise CancelledError()  # close() discarded the job while waiting
+    return link
+
+
 def install():
     if not ENABLED.is_file():
         return
@@ -166,26 +212,51 @@ def install():
     close = Session.close
     bind = Session._bind_udp
 
-    def begin(s):
-        if (
-            s._config.host != HOST
-            or s._config.username != LOGIN
-            or s._config.port != 5900
-            or getattr(s, "_relay_link", None)
-            or os.getenv("ISS_MINI_DESKTOP") != "1"
-        ):
-            return connect(s)
-        link = Link()
-        s._relay_link = link
+    def eligible(s):
+        return (
+            s._config.host == HOST
+            and s._config.username == LOGIN
+            and s._config.port == 5900
+            and not getattr(s, "_relay_link", None)
+            and os.getenv("ISS_MINI_DESKTOP") == "1"
+        )
+
+    def prewarm(s):
+        if not eligible(s) or getattr(s, "_relay_jobs", None):
+            return
+        stage("starting SSH")
+        jobs = s._relay_jobs = {}
+        pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="iss-ssh")
         try:
-            stage("starting SSH")
-            link.open_master()
+            jobs[5900] = pool.submit(_open_master)
+            if (STATE / "startup-assist.enabled").is_file():
+                jobs[5901] = pool.submit(_open_master)
+        except BaseException:
+            _discard_pending(s)
+            raise
+        finally:
+            pool.shutdown(wait=False)
+
+    def begin(s):
+        if not eligible(s):
+            _discard_pending(s)
+            return connect(s)
+        try:
+            if not getattr(s, "_relay_jobs", None):
+                stage("starting SSH")
+            link = s._relay_link = _take_master(s, 5900)
             stage("SSH established")
             s._share_sock = link.sock
+            s._relay_video = None
+
             def relay_socket(addr, port):
                 if port == 5901 and (STATE / "startup-assist.enabled").is_file():
                     from startup_stream import BurstVideo
-                    return BurstVideo(link, port)
+                    # A negotiation retry can rebind media. Keep the master
+                    # with this session and replace only its channels.
+                    if s._relay_video is None:
+                        s._relay_video = _take_master(s, port)
+                    return BurstVideo(link, port, s._relay_video)
                 return Media(link, port)
 
             s._bind_udp = relay_socket
@@ -193,6 +264,10 @@ def install():
             negotiation.socket = rfb.socket = proxy
             stats["reliable"] = True
             result = connect(s)
+            _discard_pending(s)
+            # This estimator and its transit samples belong to this session only.
+            if s._rctl is not None:
+                s._rctl.estimator.transit = getattr(s._sock_video, "transit", None)
             stage("connected")
             return result
         except BaseException as exc:
@@ -215,13 +290,20 @@ def install():
         try:
             return close(s)
         finally:
+            _discard_pending(s)
             link = getattr(s, "_relay_link", None)
             if link:
                 negotiation.socket = rfb.socket = socket
                 s._bind_udp = bind
                 s._share_sock = None
                 s._relay_link = None
-                link.close()
+                try:
+                    if getattr(s, "_relay_video", None):
+                        s._relay_video.close()
+                finally:
+                    s._relay_video = None
+                    link.close()
 
+    Session._prewarm_relay = prewarm
     Session.connect = begin
     Session.close = finish

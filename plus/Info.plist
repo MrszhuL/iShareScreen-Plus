@@ -9,11 +9,12 @@
 <key>CFBundleIconFile</key><string>AppIcon</string>
 <key>CFBundleDevelopmentRegion</key><string>zh_CN</string>
 <key>CFBundleLocalizations</key><array><string>zh-Hans</string></array>
-<key>CFBundleShortVersionString</key><string>1.0.1</string>
-<key>CFBundleVersion</key><string>2</string>
+<key>CFBundleShortVersionString</key><string>1.0.11</string>
+<key>CFBundleVersion</key><string>13</string>
 <key>LSMinimumSystemVersion</key><string>15.0</string>
 <key>LSMultipleInstancesProhibited</key><true/>
 <key>NSHighResolutionCapable</key><true/>
 <key>NSPrincipalClass</key><string>NSApplication</string>
+<key>NSMicrophoneUsageDescription</key><string>仅在你开启麦克风共享后，将本机麦克风声音传给已连接 Mac 上的 BlackHole 2ch，供远端会议和语音输入使用。</string>
 <key>NSHumanReadableCopyright</key><string>基于 iShareScreen 0.1.0 · GNU AGPL v3</string>
 </dict></plist>

@@ -71,9 +71,9 @@ struct Home:View {
             VStack(spacing:0){
                 DetailRow(icon:"display",name:"共享画面",value:model.size+"   ·   "+(live ? (model.hw ? "HEVC 硬解" : "HEVC") : "HEVC"))
                 Divider().padding(.leading,46)
-                DetailRow(icon:"gauge.with.dots.needle.67percent",name:"目标码率",value:live && model.rate>0 ? String(format:"%.1f Mbps", Double(model.rate)/1000) : "50 – 65 Mbps")
+                DetailRow(icon:"gauge.with.dots.needle.67percent",name:"目标码率",value:live && model.rate>0 ? String(format:"%.1f Mbps", Double(model.rate)/1000) : "18 – 65 Mbps")
                 Divider().padding(.leading,46)
-                DetailRow(icon:"point.3.connected.trianglepath.dotted",name:"传输方式",value:live ? (model.assist ? "SSH 双路启动" : (model.reliable ? "SSH 可靠传输" : "直连")) : (model.reliable ? (model.burst ? "SSH 可靠传输 · 双路启动" : "SSH 可靠传输") : "直连"))
+                DetailRow(icon:"point.3.connected.trianglepath.dotted",name:"传输方式",value:live ? (model.assist ? "SSH 双路启动" : (model.reliable ? (model.burst ? "SSH 画面与操作分离" : "SSH 可靠传输") : "直连")) : (model.reliable ? (model.burst ? "SSH 双路传输" : "SSH 可靠传输") : "直连"))
                 Divider().padding(.leading,46)
                 DetailRow(icon:live ? "square.stack.3d.up":"rectangle.and.hand.point.up.left",name:live ? "视频队列":"触控板速度",value:live ? "\(model.backlog) 个包":"\(model.speed)%")
             }.background(Color(nsColor:.controlBackgroundColor),in:RoundedRectangle(cornerRadius:14,style:.continuous))
@@ -135,7 +135,7 @@ struct Panel:View {
             Form {
                 Section {
                     Toggle("SSH 可靠传输",isOn:$model.reliable)
-                    Toggle("启动时双路分流",isOn:$model.burst).disabled(!model.reliable)
+                    Toggle("双路启动并分开传输画面与操作",isOn:$model.burst).disabled(!model.reliable)
                 }
                 Section {
                     Picker("触控板滚动速度",selection:$model.speed) {

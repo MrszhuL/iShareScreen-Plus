@@ -22,14 +22,21 @@ def check(*, window=True):
     from isharescreen.frontend.desktop import app
     assert all(Path(d).is_relative_to(root.parent) for d in sys.path)
     assert (root / 'Peer.swift').is_file()
-    assert RateControl().estimator.config.floor_kbps == 50000
+    assert (root / 'MicrophonePeer.swift').is_file()
+    assert native_display.lib.iss_microphone_permission
+    # Load PortAudio without opening an input or output stream.
+    import sounddevice
+    assert sounddevice.RawInputStream and sounddevice.OutputStream
+    estimate = RateControl().estimator
+    assert estimate.bwe_kbps == 20000 and estimate.config.floor_kbps == 18000
+    assert estimate.config.initial_kbps == 50000 and estimate.config.ceiling_kbps == 65000
     keys = os.urandom(32),os.urandom(14)
     send,recv=SRTPEncryptor(*keys,1),SRTPDecryptor(*keys)
     for payload in (b"startup",os.urandom(1380),b"ok"):
         assert recv.decrypt(send.encrypt(payload))[1]==payload
     import platform
     import wgpu.backends.wgpu_native
-    print(f"PASS: {platform.machine()} bundled runtime, media and 50 Mbps floor")
+    print(f"PASS: {platform.machine()} bundled runtime, media and adaptive 18–65 Mbps video")
     if not window:
         return
     adv=SimpleNamespace(width=1792,height=1120,hidpi_scale=2)
@@ -63,7 +70,7 @@ def check(*, window=True):
     assert not keys.eligible()
     print("PASS: bound Cocoa window, renamed window, unrelated window, unfocused window and remote Cmd+Tab / Cmd+Space sequences")
     w.close()
-    print('PASS: bundled runtime, bridge, media, hidden 3584x2240 display and 50 Mbps floor')
+    print('PASS: bundled runtime, bridge, media, hidden 3584x2240 display and adaptive 18–65 Mbps video')
 
 def connect():
     if (not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]{0,252}", relay.HOST)
@@ -89,6 +96,21 @@ def connect():
                 try:
                     d=s._decoder
                     record=dict(relay.stats)
+                    estimator = getattr(s._rctl, 'estimator', None)
+                    transit = getattr(estimator, 'transit', None)
+                    if transit is not None:
+                        stamp, extra, duration = transit.sample
+                        record.update(separate_video=True,
+                            extra_ms=round(extra*1000, 1) if stamp is not None and time.monotonic()-stamp < 1 else None,
+                            peak_extra_ms=round(transit.peak*1000, 1),
+                            rate_state=estimator.state, rate_cuts=estimator.decreases)
+                    record.update(input_peak=getattr(s.input, 'queue_high_water', 0))
+                    record.update(getattr(sys.modules.get("playback"), "stats", {}))
+                    sink = getattr(s._audio_callback, '__self__', None)
+                    record.update(audio_packets=s._rx_pkts_audio,
+                                  audio_played=getattr(sink, '_frames_played', 0),
+                                  audio_ready=bool(sink and s._aac is not None),
+                                  native_buffers=getattr(d, '_native_display', False))
                     record.update(pid=os.getpid(),t=round(time.monotonic()-started,3),hw=active["hw"],
                         canvas=s.canvas_dims,err=d._decode_errors,good=d.good_counts,loss=s._lost_pkts,
                         expired=getattr(s,"_expired_video",0),drop=s._video_q_dropped,rx=s._rx_bytes_video,
@@ -119,6 +141,8 @@ def connect():
     def get(self,index):
         tile=original(self,index)
         t=time.monotonic()
+        if tile is not None:
+            self._plus_frame_at=t
         if t-active['time']>.8 and (tile is not None or active['time']):
             active.setdefault("first", round(t-started,3))
             active['time']=t
@@ -127,7 +151,7 @@ def connect():
         return tile
     Session.get_frame=get
     VTHevcDecoder._build_session_locked=report_hw
-    sys.argv=["iShareScreen Plus","--host",relay.HOST,"-u",relay.LOGIN,"--password-stdin","--no-keyring","--frontend","desktop","--codec","hevc","--chroma","420","--decoder","vt","--no-curtain","--no-dynamic","--no-clipboard","--no-audio","--no-grab-keyboard","--present-fps","60","--advertise","1792x1120@2"]
+    sys.argv=["iShareScreen Plus","--host",relay.HOST,"-u",relay.LOGIN,"--password-stdin","--no-keyring","--frontend","desktop","--codec","hevc","--chroma","420","--decoder","vt","--no-curtain","--no-dynamic","--no-clipboard","--audio","--no-grab-keyboard","--present-fps","60","--advertise","1792x1120@2"]
     return cli.main()
 
 if sys.argv[1]=='--self-test':
@@ -135,6 +159,6 @@ if sys.argv[1]=='--self-test':
 elif sys.argv[1]=='--runtime-test':
     check(window=False)
 elif sys.argv[1]=='--version':
-    print('iShareScreen Plus 1.0.1 · macOS 15+')
+    print('iShareScreen Plus 1.0.11 · macOS 15+')
 else:
     raise SystemExit(connect())

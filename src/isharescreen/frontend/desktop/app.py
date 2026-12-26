@@ -25,7 +25,7 @@ from ...proxy.protocol.negotiation import AdvertiseDims
 from ...proxy.session import Session, SessionConfig
 from .audio_sink import make_audio_sink
 from .gpu import Renderer
-from .keymap import GLFW_KEY_TO_X11, glfw_button_to_rfb_bit, modifier_chord_keysym
+from .keymap import GLFW_KEY_TO_X11, _char_keysym, glfw_button_to_rfb_bit, modifier_chord_keysym
 
 
 # X11 keysyms for the Cmd-equivalent (Super_L / Super_R). When Ctrl→Cmd
@@ -45,6 +45,22 @@ log = logging.getLogger(__name__)
 # events again. Short enough to stay responsive, long enough that we
 # don't busy-spin and starve the decoder thread.
 _FRESH_TILE_WAIT_S = 0.005
+_NATIVE_TILE_WAIT_S = 1 / 60
+
+
+def _wait_for_tile(session, native: bool, pending_present: bool, next_present_t: float):
+    if session.wait_for_fresh_tile(timeout=0):
+        return
+    # The native viewer gets an immediate GLFW wakeup from both Cocoa input
+    # and decoded frames. A static desktop only needs a periodic UI check.
+    wait = _NATIVE_TILE_WAIT_S if native else _FRESH_TILE_WAIT_S
+    if pending_present:
+        wait = min(wait, max(0.0001, next_present_t - time.monotonic()))
+    glfw.wait_events_timeout(wait)
+    if native:
+        # Consume the wakeup *before* draining the latest slot. Otherwise
+        # each frame that arrived during the wait costs an extra UI pass.
+        session.wait_for_fresh_tile(timeout=0)
 
 
 # ── dynamic resolution ───────────────────────────────────────────────
@@ -350,6 +366,9 @@ def _run_viewer(
     session = Session(config)
     # Stop frame producers before closing their native window consumers.
     resources.callback(session.close)
+    prewarm = getattr(session, "_prewarm_relay", None)
+    if prewarm is not None:
+        prewarm()
     # The linked Mac uses a known canvas. Compile the Metal pipelines before
     # accepting live video, otherwise Python GPU setup can starve UDP receipt.
     warm = None
@@ -573,11 +592,16 @@ def _run_viewer(
     warm = None
     renderer.expect_tiles(num_tiles)
 
+    native_decoder = None
     if use_native:
         try:
             from native_display import Display
             native_video = Display(glfw_window)
             window_resources.callback(native_video.close)
+            decoder = getattr(session, "_decoder", None)
+            if hasattr(decoder, "set_native_display"):
+                decoder.set_native_display(True)
+                native_decoder = decoder
         except Exception:
             log.exception("Native display unavailable, using wgpu")
 
@@ -847,8 +871,10 @@ def _run_viewer(
         session.input.key_event(action != glfw.RELEASE, keysym)
 
     def on_char(_w, codepoint):
-        session.input.key_event(True, codepoint)
-        session.input.key_event(False, codepoint)
+        # Raw U+FFxx code points can alias X11 special keys (e.g. （ is 0xFF08).
+        keysym = _char_keysym(chr(codepoint))
+        session.input.key_event(True, keysym)
+        session.input.key_event(False, keysym)
 
     def on_paired_scroll(_w, dx, dy):
         if boundary is not None and not refresh_position():
@@ -1012,16 +1038,12 @@ def _run_viewer(
                     return
             session.input.key_event(action != glfw.RELEASE, keysym)
 
-        def on_char2(_w, codepoint):
-            session.input.key_event(True, codepoint)
-            session.input.key_event(False, codepoint)
-
         glfw.set_cursor_pos_callback(gw2, on_pos2)
         glfw.set_mouse_button_callback(gw2, on_btn2)
         glfw.set_scroll_callback(gw2, on_scroll2)
         glfw.set_cursor_enter_callback(gw2, on_enter2)
         glfw.set_key_callback(gw2, on_key2)
-        glfw.set_char_callback(gw2, on_char2)
+        glfw.set_char_callback(gw2, on_char)
 
         def draw2():
             try:
@@ -1559,13 +1581,7 @@ def _run_viewer(
                     _alive.append(sv)
             secondaries[:] = _alive
 
-        if not session.wait_for_fresh_tile(timeout=0):
-            # Cocoa input wakes this wait immediately; decoded tiles post an
-            # empty native event. Never park the UI on a Python Event.
-            wait = _FRESH_TILE_WAIT_S
-            if pending_present:
-                wait = min(wait, max(0.0001, next_present_t - time.monotonic()))
-            glfw.wait_events_timeout(wait)
+        _wait_for_tile(session, native_video is not None, pending_present, next_present_t)
 
         # Drain fresh decoded frames + upload.
         any_fresh = False
@@ -1591,6 +1607,12 @@ def _run_viewer(
                 # Always re-use this frame if the native path becomes unavailable.
                 native_video.close()
                 native_video = None
+                if native_decoder is not None:
+                    native_decoder.set_native_display(False)
+            if native_decoder is not None:
+                tf = native_decoder.frame_for_upload(tf)
+                if tf is None:
+                    continue
             renderer.upload_tile(ti, tf, slot_h)
             any_fresh = True
 

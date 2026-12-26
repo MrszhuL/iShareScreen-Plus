@@ -28,6 +28,7 @@ final class Client: ObservableObject {
     var viewer:Process?
     var router:ShortcutRouter?
     var canceled = false
+    var reconnectAfterStop = false
     var errors = Pipe()
     var stopURL = support.appendingPathComponent("stop")
     var willStart:(()->Void)?
@@ -155,6 +156,12 @@ final class Client: ObservableObject {
     }
     func process(_ line:String) {
         guard phase == .starting || phase == .active else{return}
+        if line=="iss-reconnect" {
+            guard phase == .active else{return}
+            reconnectAfterStop=true
+            disconnect()
+            return
+        }
         if line=="iss-panel" {
             if phase == .active {showPanel?()}
             return

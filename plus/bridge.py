@@ -15,12 +15,17 @@ import time
 from pathlib import Path
 
 import AppKit as A
+import CoreFoundation as CF
 import glfw
 import objc
 import scrolling
 import motion
-from shortcuts import MODIFIERS, Shortcuts
+import pointer_guard
+from wake import ScreenRecovery, request_refresh
+from voice import Voice
+from shortcuts import MODIFIERS, SHIFT, Shortcuts
 from transport import Link
+from isharescreen.frontend.desktop.keymap import _char_keysym
 
 SUPPORTED = (
     "public.utf8-plain-text",
@@ -41,6 +46,10 @@ PIN = "com.apple.inputmethod.SCIM.ITABC"
 US = "com.apple.keylayout.US"
 ABC = "com.apple.keylayout.ABC"
 SOURCES = (PIN, US, ABC)
+# The Pinyin layout supplies these directly, including two-character marks.
+# Leave syllable separators, candidate numbers and letters to the remote IME.
+PINYIN_PUNCTUATION = frozenset("，。？！、；：【】「」《》·（）｜～¥“”‘’") | {"……", "——"}
+PINYIN_SHIFT = str.maketrans("1234567890-=`[]\\;',./", '!@#$%^&*()_+~{}|:"<>?')
 carbon = C.CDLL("/System/Library/Frameworks/Carbon.framework/Carbon")
 p = C.c_void_p
 
@@ -62,6 +71,17 @@ secure = fn("IsSecureEventInputEnabled", C.c_bool)
 listEnabled = fn("TISCreateInputSourceList", p, p, C.c_bool)
 count = fn("CFArrayGetCount", C.c_long, p)
 entry = fn("CFArrayGetValueAtIndex", p, p, C.c_long)
+
+
+def pinyin_punctuation(event):
+    text = event.characters()
+    if text not in PINYIN_PUNCTUATION:
+        return None
+    if CF.CFPreferencesCopyAppValue(
+        "usesHalfwidthPunctuation", "com.apple.inputmethod.CoreChineseEngineFramework"
+    ):
+        return None
+    return text
 
 
 def sourceID(source):
@@ -148,6 +168,11 @@ def write(board, payload):
 
 class Actions(A.NSObject):
     @objc.typedSelector(b"v@:@")
+    def toggleVoice_(self, sender):
+        if self.owner:
+            self.owner.command("voice")
+
+    @objc.typedSelector(b"v@:@")
     def invoke_(self, sender):
         try:
             self.owner.command(self.commands[int(sender.tag())])
@@ -155,7 +180,82 @@ class Actions(A.NSObject):
             self.owner.message("操作未完成")
 
 
+class FullscreenTitlebar:
+    """Hide the viewer's separator only while its title bar floats over video."""
+
+    def __init__(self, win):
+        # AppKit draws the line on a separate full-screen surface, but the
+        # original window controls it. Don't crop or rescale the video.
+        self.window = win
+        self.original = win.titlebarSeparatorStyle()
+        self.center = A.NSNotificationCenter.defaultCenter()
+        self.observers = [
+            self.center.addObserverForName_object_queue_usingBlock_(
+                name, win, None,
+                lambda note, style=style: note.object().setTitlebarSeparatorStyle_(style),
+            )
+            for name, style in (
+                (A.NSWindowDidEnterFullScreenNotification, A.NSTitlebarSeparatorStyleNone),
+                (A.NSWindowDidExitFullScreenNotification, self.original),
+            )
+        ]
+        if win.styleMask() & A.NSWindowStyleMaskFullScreen:
+            win.setTitlebarSeparatorStyle_(A.NSTitlebarSeparatorStyleNone)
+
+    def close(self):
+        for token in self.observers:
+            self.center.removeObserver_(token)
+        self.observers.clear()
+        self.window.setTitlebarSeparatorStyle_(self.original)
+
+
+class MicrophoneControl:
+    """Keep the only microphone switch in the local window title bar."""
+
+    def __init__(self, cocoa_window, target):
+        win = objc.objc_object(c_void_p=cocoa_window)
+        box = A.NSView.alloc().initWithFrame_(A.NSMakeRect(0, 0, 130, 28))
+        self.button = A.NSButton.buttonWithTitle_target_action_("麦克风 关", target, "toggleVoice:")
+        self.button.setFrame_(A.NSMakeRect(0, 1, 122, 26))
+        self.button.setBezelStyle_(A.NSBezelStyleAccessoryBarAction)
+        self.button.setImagePosition_(A.NSImageLeading)
+        box.addSubview_(self.button)
+        self.accessory = A.NSTitlebarAccessoryViewController.alloc().init()
+        self.accessory.setView_(box)
+        self.accessory.setLayoutAttribute_(A.NSLayoutAttributeRight)
+        win.addTitlebarAccessoryViewController_(self.accessory)
+        self.titlebar = FullscreenTitlebar(win)
+
+    def show(self, state, hint):
+        title, symbol = {
+            "off": ("关", "mic.slash"),
+            "locked": ("先解锁", "lock"),
+            "unknown": ("等待同步", "mic.slash"),
+            "connecting": ("连接中", "mic.slash"),
+            "permission": ("待授权", "mic.slash"),
+            "sending": ("发送中", "mic.fill"),
+            "live": ("有声音", "waveform"),
+            "quiet": ("音量低", "mic.fill"),
+            "stopping": ("关闭中", "mic.slash"),
+            "error": ("未开启", "exclamationmark.triangle"),
+        }[state]
+        self.button.setTitle_("麦克风 " + title)
+        self.button.setToolTip_(hint)
+        self.button.setImage_(A.NSImage.imageWithSystemSymbolName_accessibilityDescription_(
+            symbol, hint))
+
+    def close(self):
+        self.titlebar.close()
+        self.accessory.removeFromParentViewController()
+
+
 class Bridge:
+    voice = None
+    mic_control = None
+    dictation_second_tap = None
+    # The standalone build asks for a password on every connection.
+    auto_reconnect = False
+
     def __init__(self, session, window):
         self.session = session
         self.window = window
@@ -167,6 +267,13 @@ class Bridge:
         self.blocked = False
         self.drag_source = None
         self.ready = False
+        self.recovery = ScreenRecovery()
+        self.locked = None
+        self.woke = threading.Event()
+        self.activity = self.manual_refresh = self.reconnecting = False
+        self.moves = pointer_guard.stats["moves"]
+        self.scrolls = motion.counts["precise"]
+        self.pending_files = 0
         self.clip = os.getenv("ISS_CLIP_SYNC") != "0"
         self.keyboard = os.getenv("ISS_IME_SYNC") != "0"
         self.focus = False
@@ -208,13 +315,34 @@ class Bridge:
             )
         }
         self.hook = A.NSEvent.addLocalMonitorForEventsMatchingMask_handler_(
-            A.NSEventMaskKeyDown | A.NSEventMaskKeyUp, self.native_key
+            A.NSEventMaskKeyDown | A.NSEventMaskKeyUp | A.NSEventMaskFlagsChanged,
+            self.native_key,
         )
         glfw.set_drop_callback(window, self.drop)
         self.thread = threading.Thread(
             target=self.start, name="iss-mac-services", daemon=True
         )
         self.trackpad = motion.Trackpad(self)
+        self.workspace = A.NSWorkspace.sharedWorkspace().notificationCenter()
+        flag = self.woke
+        self.observers = [
+            self.workspace.addObserverForName_object_queue_usingBlock_(
+                name, None, None, lambda _: flag.set()
+            )
+            for name in (A.NSWorkspaceDidWakeNotification,
+                         A.NSWorkspaceScreensDidWakeNotification,
+                         A.NSWorkspaceSessionDidBecomeActiveNotification)
+        ]
+        self.sleep_observers = [
+            (center, center.addObserverForName_object_queue_usingBlock_(
+                name, None, None, self.stop_voice))
+            for center, name in (
+                (self.workspace, A.NSWorkspaceWillSleepNotification),
+                (self.workspace, A.NSWorkspaceScreensDidSleepNotification),
+                (self.workspace, A.NSWorkspaceSessionDidResignActiveNotification),
+                (A.NSDistributedNotificationCenter.defaultCenter(), "com.apple.screenIsLocked"),
+            )
+        ]
         self.thread.start()
 
     def menu(self):
@@ -239,7 +367,11 @@ class Bridge:
         self.items = {}
         for key, title in [
             ("panel", "连接面板…"),
+            ("refresh", "刷新远程画面"),
+            ("reconnect", "重新连接…"),
             ("status", "正在连接同步服务…"),
+            ("audio", "播放 Mac mini 声音"),
+            ("-", ""),
             ("clip", "共享剪贴板"),
             ("keyboard", "同步中英文输入法"),
             ("pinyin", "简体拼音"),
@@ -264,6 +396,7 @@ class Bridge:
             ("grant", "检查快捷键权限…"),
             ("switch", "远端切换应用  ⌘Tab"),
             ("spot", "远端聚焦搜索  ⌘空格"),
+            ("dictate", "触发远端听写  ⌃ ⌃"),
             ("shot", "远端截屏到剪贴板"),
             ("close", "断开屏幕共享"),
         ]:
@@ -280,6 +413,13 @@ class Bridge:
             self.items[key] = i
             if key == "status":
                 i.setEnabled_(False)
+            if key == "audio":
+                available = bool(getattr(self.session, "_audio_callback", None)
+                                 and getattr(self.session, "_aac", None))
+                i.setState_(int(available and not self.session._audio_user_mute))
+                if not available:
+                    i.setTitle_("远端声音不可用 · 请检查本机输出")
+                    i.setEnabled_(False)
             if key in ("keyboard", "clip", "keys", "smooth", "responsive"):
                 i.setState_(int(self.shortcuts.enabled if key=="keys" else getattr(self,key)))
 
@@ -301,6 +441,12 @@ class Bridge:
 
         self.items["reliable"].setState_(int(relay.ENABLED.is_file()))
         self.show_scroll()
+        try:
+            self.mic_control = MicrophoneControl(self.cocoa_window, self.target)
+            self.show_voice("off")
+        except Exception:
+            self.message("无法加载窗口麦克风按钮")
+        relay.stats["mic_controls"] = int(self.mic_control is not None)
 
     def show_scroll(self):
         level = scrolling.vertical.level
@@ -354,8 +500,12 @@ class Bridge:
 
 
     def request(self, op):
+        if self.reconnecting:
+            return False
         try:
             self.to_peer.put_nowait(op)
+            if op[0] in ("send", "receive", "drag"):
+                self.pending_files += 1
             self.poke.set()
             return True
         except queue.Full:
@@ -365,6 +515,7 @@ class Bridge:
     def transfer(self, link, paths, to_remote, paste, drag=False):
         if self.active_files or not paths:
             self.from_peer.put(("failed", "请先拷贝文件，或等待上次传输完成"))
+            self.from_peer.put(("file_done", None))
             return
         self.active_files = True
 
@@ -375,8 +526,10 @@ class Bridge:
                     self.request_from_thread(("file_result", files, paste))
                 else:
                     self.from_peer.put(("drag" if drag else "download", files))
+                    self.from_peer.put(("file_done", None))
             except Exception:
                 self.from_peer.put(("failed", "传输失败，请检查文件名和访问权限"))
+                self.from_peer.put(("file_done", None))
             finally:
                 self.active_files = False
 
@@ -388,6 +541,7 @@ class Bridge:
             self.poke.set()
         except queue.Full:
             self.from_peer.put(("failed", "同步服务繁忙"))
+            self.from_peer.put(("file_done", None))
 
     def start(self):
         link = Link(existing=getattr(self.session, "_share_sock", None))
@@ -395,6 +549,7 @@ class Bridge:
             meta = link.connect()
             self.link = link
             self.from_peer.put(("ready", meta))
+            locked = meta.get("locked")
             last = None
             while not self.stop.is_set():
                 self.poke.wait(0.16)
@@ -430,6 +585,9 @@ class Bridge:
                 if kind == "file_result":
                     req["files"] = data
                 result = link.call(req)
+                if result.get("locked") is not locked:
+                    locked = result.get("locked")
+                    self.from_peer.put(("lock", locked))
                 if "source" in result:
                     x = (result["source"], result["secure"])
                     if x != last or kind == "source":
@@ -447,6 +605,10 @@ class Bridge:
                     )
                 if "paths" in result:
                     self.transfer(link, result["paths"], False, False)
+                if kind == "file_result" or (
+                    kind in ("receive", "drag") and not ("paths" in result or "drag" in result)
+                ):
+                    self.from_peer.put(("file_done", None))
                 if result.get("fileCopy"):
                     self.from_peer.put(("remote_files", None))
                 if kind == "source" and not result.get("selected"):
@@ -470,6 +632,13 @@ class Bridge:
             link.close()
 
     def close(self):
+        for center, observer in self.sleep_observers:
+            center.removeObserver_(observer)
+        if self.voice:
+            self.stop_voice()
+            self.voice.thread.join(timeout=1)
+        for observer in self.observers:
+            self.workspace.removeObserver_(observer)
         self.trackpad.close()
         self.router("off")
         self.shortcuts.close()
@@ -479,6 +648,8 @@ class Bridge:
             A.NSEvent.removeMonitor_(self.hook)
         if self.drag_source is not None:
             self.drag_source.dismiss()
+        if self.mic_control:
+            self.mic_control.close()
         self.root.removeItem_(self.top)
         self.target.owner = None
         self.thread.join(timeout=2.5)
@@ -499,6 +670,11 @@ class Bridge:
     def owns_window(self, win):
         return bool(win is not None and self.cocoa_window and objc.pyobjc_id(win) == self.cocoa_window)
 
+    def _sync_shift(self, held):
+        # Share Shift's lifetime across local shortcuts, GLFW and modifier-clicks.
+        flags = self.shortcuts.mods
+        self.shortcuts.sync(flags | SHIFT if held else flags & ~SHIFT)
+
     def native_key(self, e):
         # Local window only. Let the remote Pinyin engine compose the physical keys
         # once and keep Cmd shortcuts out of GLFW's local text composition.
@@ -508,6 +684,16 @@ class Bridge:
             key = int(e.keyCode())
             down = e.type() == A.NSEventTypeKeyDown
             mod = int(e.modifierFlags())
+            if e.type() == A.NSEventTypeFlagsChanged:
+                # After Shift-clicking into the window, GLFW can discard the
+                # release because the original press happened in another app.
+                if (
+                    not self.shortcuts.port
+                    and self.shortcuts.mods & SHIFT
+                    and not mod & SHIFT
+                ):
+                    self._sync_shift(False)
+                return e
             cmd = bool(mod & A.NSEventModifierFlagCommand)
             control = bool(mod & A.NSEventModifierFlagControl)
             opt = bool(mod & A.NSEventModifierFlagOption)
@@ -516,6 +702,8 @@ class Bridge:
                 return None
             if not down:
                 return e
+            self.dictation_second_tap = None
+            self.activity = True
             if self.shortcuts.enabled and not self.blocked and not secure():
                 if self.shortcuts.key(
                     key,
@@ -533,8 +721,27 @@ class Bridge:
                 and not (control or cmd or opt)
                 and printable
             ):
+                if (
+                    not glfw.KEY_A <= printable <= glfw.KEY_Z
+                    and getattr(self, "locked", None) is False
+                    and not self.blocked
+                    and not mod & A.NSEventModifierFlagCapsLock
+                    and not secure()
+                ):
+                    text = pinyin_punctuation(e)
+                    if text:
+                        self.consumed.add(key)
+                        for char in text:
+                            self.chord(_char_keysym(char), ())
+                        return None
+                # RFB expects the shifted character even with Shift held.
+                # GLFW key tokens already use uppercase ASCII for letters.
+                if mod & SHIFT:
+                    printable = PINYIN_SHIFT.get(printable, printable)
+                elif glfw.KEY_A <= printable <= glfw.KEY_Z:
+                    printable = ord(chr(printable).lower())
                 self.consumed.add(key)
-                self.chord(printable + 32 if 65 <= printable <= 90 else printable, ())
+                self.chord(printable, ())
                 return None
         except Exception:
             pass
@@ -545,6 +752,10 @@ class Bridge:
             return True
         if not self.shortcuts.enabled:
             return False
+        if key in (glfw.KEY_LEFT_SHIFT, glfw.KEY_RIGHT_SHIFT):
+            if not self.shortcuts.port:
+                self._sync_shift(mods & glfw.MOD_SHIFT)
+            return True
         if self.shortcuts.port and key in (
             glfw.KEY_LEFT_SUPER,
             glfw.KEY_RIGHT_SUPER,
@@ -552,8 +763,6 @@ class Bridge:
             glfw.KEY_RIGHT_ALT,
             glfw.KEY_LEFT_CONTROL,
             glfw.KEY_RIGHT_CONTROL,
-            glfw.KEY_LEFT_SHIFT,
-            glfw.KEY_RIGHT_SHIFT,
         ):
             return True
         if key in (glfw.KEY_LEFT_SUPER, glfw.KEY_RIGHT_SUPER):
@@ -574,7 +783,19 @@ class Bridge:
         return False
 
     def mouse(self, action, mods):
+        self.shortcuts.cancel_control_tap()
+        self.dictation_second_tap = None
         self.trackpad.cancel()
+        if action == glfw.PRESS:
+            self.activity = True
+        # Shift may have been pressed before the viewer gained focus.
+        if (
+            action == glfw.PRESS
+            and self.shortcuts.enabled
+            and not self.blocked
+            and not secure()
+        ):
+            self._sync_shift(mods & glfw.MOD_SHIFT)
         if (
             self.shortcuts.enabled
             and not self.shortcuts.port
@@ -589,10 +810,103 @@ class Bridge:
         if paths:
             self.command("send", list(paths))
 
+    def stop_voice(self, notification=None):
+        voice = self.voice
+        if voice is not None:
+            voice.stop()
+
+    def voice_event(self, state, error):
+        # Runs on the voice worker. Pause before it can write the first block,
+        # even if the main thread is busy tracking a menu or resizing a window.
+        if state in ("sending", "off"):
+            callback = getattr(self.session, "_audio_callback", None)
+            sink = getattr(callback, "__self__", None)
+            pause = getattr(sink, "set_microphone_sharing", None)
+            if pause is not None:
+                pause(state == "sending")
+            relay.stats["mic_audio_paused"] = state == "sending" and pause is not None
+            relay.stats["mic_route"] = getattr(self.voice, "route", None) if state == "sending" else None
+        self.from_peer.put(("voice", (state, error)))
+
+    def show_voice(self, state, error=None):
+        # Only report connection state to diagnostics, never signal activity.
+        rendered = state in ("live", "quiet")
+        relay.stats["mic_state"] = "connected" if rendered else state
+        hint = error or {
+            "off": "共享本机麦克风给 Mac mini，共享期间暂停播放远端声音",
+            "locked": "请先解锁 Mac mini，再点击开启麦克风",
+            "unknown": "暂时无法确认 Mac mini 是否已解锁，麦克风共享已关闭",
+            "connecting": "正在连接 BlackHole 2ch，点击取消",
+            "permission": "请在本机允许麦克风访问，点击取消共享",
+            "sending": "麦克风正在发送，等待 BlackHole 2ch 确认，点击停止",
+            "live": "BlackHole 2ch 已收到声音，点击停止共享",
+            "quiet": "BlackHole 2ch 已连接，当前音量很低，点击停止共享",
+            "stopping": "正在关闭麦克风…",
+        }[state]
+        active = state in ("sending", "live", "quiet", "stopping")
+        if self.mic_control:
+            self.mic_control.show(state, hint)
+        if getattr(self.session, "_audio_callback", None) and getattr(self.session, "_aac", None):
+            item = self.items["audio"]
+            item.setTitle_("Mac mini 声音已暂停（麦克风共享中）" if active else "播放 Mac mini 声音")
+            item.setEnabled_(not active)
+            item.setState_(int(not active and not self.session._audio_user_mute))
+        if state in ("connecting", "permission", "sending", "error", "stopping"):
+            self.message(hint)
+        elif rendered and not getattr(self, "voice_confirmed", False):
+            self.voice_confirmed = True
+            self.message("BlackHole 2ch 已连接，远端声音暂停播放")
+        if not rendered:
+            self.voice_confirmed = False
+
     def command(self, key, paths=None):
-        if key == "panel":
+        if key == "dictate":
+            if not self.voice or not getattr(self, "voice_confirmed", False):
+                self.message("请先通过窗口右上角的按钮开启麦克风")
+                return
+            if self.dictation_second_tap is None and self.can_dictate():
+                self.shortcuts.cancel_control_tap()
+                self.chord(0xFFE3, ())
+                self.dictation_second_tap = time.monotonic() + 0.11
+            return
+        if key == "audio":
+            self.session._audio_user_mute = not self.session._audio_user_mute
+            self.items[key].setState_(int(not self.session._audio_user_mute))
+            return
+        if key == "voice":
+            if self.voice:
+                self.stop_voice()
+                self.show_voice("stopping")
+            elif self.locked:
+                self.show_voice("locked")
+            elif not self.ready or self.reconnecting:
+                self.show_voice("error", "请先连接同步服务")
+            elif self.locked is not False:
+                self.show_voice("unknown")
+            else:
+                self.voice = Voice(self.link.sock, self.voice_event)
+                self.show_voice("connecting")
+                try:
+                    self.voice.start()
+                except RuntimeError:
+                    self.voice = None
+                    self.show_voice("error", "麦克风未能启动，请重试")
+            return
+        if key == "refresh":
+            self.manual_refresh = True
+            return
+        if key in ("panel", "reconnect"):
+            if key == "reconnect" and self.transfer_busy():
+                self.message("正在传输，请完成后再重连")
+                return
             parent = A.NSRunningApplication.runningApplicationWithProcessIdentifier_(os.getppid())
             if parent and parent.bundleIdentifier() == "io.github.mrszhul.isharescreen-plus":
+                if key == "reconnect":
+                    if not self.reconnecting:
+                        self.stop_voice()
+                        self.reconnecting = True
+                        print("iss-reconnect", flush=True)
+                    return
                 if hasattr(self.app, "yieldActivationToApplication_"):
                     self.app.yieldActivationToApplication_(parent)
                 print("iss-panel", flush=True)
@@ -768,6 +1082,33 @@ class Bridge:
         self.request(("source", name, False))
 
     def update(self, op, v):
+        if op == "voice":
+            state, error = v
+            if state == "off":
+                self.voice = None
+                if not error:
+                    self.message("麦克风已关闭")
+            elif not self.voice or self.voice.cancel.is_set():
+                return
+            if state == "off" and self.locked is not False:
+                self.show_voice("locked" if self.locked else "unknown")
+            else:
+                self.show_voice("error" if error else state, error)
+            return
+        if op == "file_done":
+            self.pending_files = max(0, self.pending_files - 1)
+            return
+        if op in ("ready", "lock", "offline"):
+            self.locked = v.get("locked") if op == "ready" else v if op == "lock" else None
+            if self.locked is not False:
+                self.stop_voice()
+            if self.mic_control and not self.voice:
+                self.show_voice({True: "locked", False: "off", None: "unknown"}[self.locked])
+            estimator = getattr(self.session._rctl, "estimator", None)
+            if estimator is not None:
+                estimator.set_locked(self.locked is True)
+            if op == "lock":
+                return
         if op == "ready":
             self.ready = True
             relay.stats["sync"] = True
@@ -778,6 +1119,7 @@ class Bridge:
             self.message("同步已连接")
             return
         if op == "offline":
+            self.pending_files = 0
             self.ready = False
             relay.stats["sync"] = False
             print("iss-sync 0", flush=True)
@@ -867,6 +1209,49 @@ class Bridge:
         if op in ("failed", "note"):
             self.message(v)
 
+    def transfer_busy(self):
+        return bool(self.active_files or self.pending_files or self.busy
+                    or getattr(self.drag_source, "panel", None))
+
+    def can_dictate(self):
+        return (self.ready and self.locked is False and not self.reconnecting
+                and not self.blocked and not secure() and not self.shortcuts.mods
+                and not self.held and self.voice is not None and not self.voice.cancel.is_set())
+
+    def check_picture(self, active, now):
+        if self.reconnecting or glfw.window_should_close(self.window):
+            return
+        wake = self.woke.is_set()
+        if wake:
+            self.woke.clear()
+            estimator = getattr(self.session._rctl, "estimator", None)
+            if estimator is not None:
+                estimator.resume()
+        moves, scrolls = pointer_guard.stats["moves"], motion.counts["precise"]
+        if scrolls != self.scrolls:
+            self.shortcuts.cancel_control_tap()
+        second = self.dictation_second_tap
+        if second is not None and (not active or now >= second):
+            self.dictation_second_tap = None
+            if active and now - second < 0.22 and self.can_dictate():
+                self.chord(0xFFE3, ())
+        activity = self.activity or moves != self.moves or scrolls != self.scrolls
+        self.moves, self.scrolls = moves, scrolls
+        action = self.recovery.tick(
+            now, getattr(self.session, "_plus_frame_at", None), focused=active,
+            locked=self.locked, wake=wake, activity=activity,
+            manual=self.manual_refresh, busy=self.transfer_busy(),
+        )
+        self.activity = self.manual_refresh = False
+        if action == "refresh":
+            request_refresh(self.session)
+            relay.stats["refreshes"] = relay.stats.get("refreshes", 0) + 1
+        elif action == "recover":
+            if self.auto_reconnect:
+                self.command("reconnect")
+            else:
+                self.message("未收到新画面，可点「重新连接…」")
+
     def tick(self):
         if os.getenv("ISS_PLUS_STOP") and time.monotonic()>=getattr(self,"stop_check",0):
             self.stop_check=time.monotonic()+0.20
@@ -895,6 +1280,7 @@ class Bridge:
             self.route_tick(active, now)
             while not self.from_peer.empty():
                 self.update(*self.from_peer.get_nowait())
+            self.check_picture(active, now)
             if active and self.ready and self.keyboard:
                 x = current()
                 if self.needs_source or x != self.local:

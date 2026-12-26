@@ -494,7 +494,9 @@ The legacy unencrypted `0x05` path in this daemon only special-cases
 
 #### 8.1.2 Keysyms Outside Latin-1
 
-Characters up to U+00FF use their code point as the keysym. For other characters, X11 defines Unicode keysyms of the form `0x01000000 + code point`. The iShareScreen browser viewer sends that form. The desktop viewer still sends the raw code point. Whether `screensharingd` accepts either form for characters above U+00FF has **not been tested** against a host, and remains a revision gap. A client can avoid the question for composed characters: send the base key while forwarding the Option modifier, and the host composes the character itself. The browser viewer does this for macOS Option combinations. [Browser viewer](../src/isharescreen/frontend/wt/static/viewer.js), [Desktop keymap](../src/isharescreen/frontend/desktop/keymap.py)
+For printable characters through U+00FF, the viewers send the character code as the keysym. For higher code points both viewers use the X11 Unicode form `0x01000000 | code point`. This applies to text only. Special keys retain their X11 values, so the full-width left parenthesis `（` (U+FF08) is distinguishable from Backspace (`0xff08`).
+
+On a macOS 27.3 host, a Pinyin text view received `，。？！、` intact with Unicode keysyms, including when Shift was held for `？！`. Sending the same five raw code points produced no additional text. Other scripts and host versions remain unverified. [Browser viewer](../src/isharescreen/frontend/wt/static/viewer.js), [Desktop keymap](../src/isharescreen/frontend/desktop/keymap.py)
 
 ### 8.2 Client-to-Server Message Registry
 
@@ -507,7 +509,7 @@ Characters up to U+00FF use their code point as the keysym. For other characters
 | `0x09` | AutoFrameBufferUpdate | steady | §8.11 |
 | `0x0a` | SetMode | prelude | §5.7 |
 | `0x0d` | SetDisplayMessage | preface/steady | §7.4 |
-| `0x10` | EncryptedInputEvent | steady | 2-byte header + a 16-byte AES block (decrypted in place with the session ECB cryptor); a `0xff` marker byte selects the event: keyboard (`keysym u32`, down-flag) or pointer (button/scroll mask, x/y). `HandleEncryptedEventMessage`. Keysyms are X11. The daemon maps `Meta_L`/`Meta_R` (`0xffe7`/`0xffe8`) to Option and `Alt_L`/`Alt_R` (`0xffe9`/`0xffea`) to Command. Host handling of characters above U+00FF is a revision gap (§8.1.2). |
+| `0x10` | EncryptedInputEvent | steady | 2-byte header + a 16-byte AES block (decrypted in place with the session ECB cryptor); a `0xff` marker byte selects the event: keyboard (`keysym u32`, down-flag) or pointer (button/scroll mask, x/y). `HandleEncryptedEventMessage`. Keysyms are X11. The daemon maps `Meta_L`/`Meta_R` (`0xffe7`/`0xffe8`) to Option and `Alt_L`/`Alt_R` (`0xffe9`/`0xffea`) to Command. See §8.1.2 for a host test of Unicode punctuation. |
 | `0x12` | SetEncryptionMessage | prelude | §5.6 |
 | `0x15` | AutoPasteboard | steady | §8.12 |
 | `0x1c` | MediaStreamOptions | steady | **Partially specified / experimental** — §10.3; full schema a **revision gap** |
@@ -1284,6 +1286,6 @@ Derived from packet captures, runtime traces, and static analysis of `screenshar
 - **`0x3f3` 3-bit command-code → meaning mapping** — all other MVS framing is recovered (§8.9.4).
 - `0x3ea` rectangle body beyond pre-processing (§8.9.3).
 - **Client→server records over 65498 bytes** (§6.4.2, §6.4.6). It is unknown whether the daemon reassembles a client→server message, such as a large `0x1f` clipboard, split across records.
-- **Unicode keysyms** (§8.1.2). Host handling of `0x01000000 + code point` keysyms, and of raw code points above U+00FF, is untested.
+- **Unicode keysyms** (§8.1.2). Extend the punctuation test to other scripts and host versions.
 - **ViewerInfo bits 30/31/32/35/81** (§5.5) — viewer-internal: tested neither in `screensharingd` nor `ScreensharingAgent` (the Agent receives digested flags, not the raw bitmap).
 - **`0x14` MiscStatus `cmd` space** (a live `cmd=4` is unexplained, §8.2.1); **RTCP APP/LTR** ack semantics + server reference-selection on loss (§10.8); **§10.9** key lifecycle and host-version coverage of dynamic-resolution renegotiation; `generation` counter increment semantics (§6.2).

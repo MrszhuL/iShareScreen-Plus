@@ -97,6 +97,9 @@ _CATALOG = (
           ("LOG_RFB_IN", "log incoming RFB messages"),
           ("LOG_RFB_OUT", "log outgoing RFB messages"),
           ("VT_DEBUG", "log VideoToolbox diagnostics"),
+          ("VT_SERIAL", "disable pipelined VideoToolbox decoding in the paired viewer"),
+          ("WGPU_ONLY", "use the wgpu renderer instead of the native macOS video layer"),
+          ("NATIVE_420", "allow VideoToolbox full-range NV12 buffers on a 4:2:0 source"),
           ("WT_DEBUG_SETTINGS", "log WebTransport settings"),
           ("WT_PROFILE", "profile WebTransport and video receive processing"),
       )),
@@ -115,9 +118,13 @@ DEVELOPER_OPTIONS = tuple(o for o in _CATALOG if o not in OPTIONS + LAUNCHER_OPT
 _DEVELOPER_BY_NAME = {o.flag: o for o in DEVELOPER_OPTIONS}
 
 
-# Already exposed by the main CLI, with codec/decoder cross-validation.
+# Settings supplied by the main CLI or by the paired macOS launcher itself.
+# Keep the identity checks internal to the launcher.
 EXISTING_OPTIONS = {
     "ISS_VIDEO_CODEC": "--codec", "ISS_VIDEO_CHROMA": "--chroma", "ISS_DECODER": "--decoder",
+    "ISS_MINI_DESKTOP": "Plus launcher mode",
+    "ISS_PLUS_HOST": "Plus launcher host",
+    "ISS_PLUS_ACCOUNT": "Plus launcher account",
 }
 
 

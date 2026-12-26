@@ -33,7 +33,7 @@ final class ShortcutRouter {
         while let index=buffer.firstIndex(of:10) {
             let text=String(decoding:buffer[..<index],as:UTF8.self)
             buffer.removeSubrange(...index)
-            if text=="iss-panel" || text.hasPrefix("iss-live ") || text.hasPrefix("iss-sync ") || text.hasPrefix("iss-stage ") {update?(text); continue}
+            if text=="iss-panel" || text=="iss-reconnect" || text.hasPrefix("iss-live ") || text.hasPrefix("iss-sync ") || text.hasPrefix("iss-stage ") {update?(text); continue}
             switch text {
             case "iss-shortcut ready": armed=true
             case "iss-shortcut off": enabled=false

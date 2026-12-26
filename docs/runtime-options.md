@@ -114,6 +114,11 @@ scripts and regression tests.
 
 ## Compatibility and initialization
 
+The Plus launcher supplies `ISS_MINI_DESKTOP`, `ISS_PLUS_HOST` and
+`ISS_PLUS_ACCOUNT` to scope native integration to the selected Mac. For
+performance comparisons the developer options `native-420`, `vt-serial`
+and `wgpu-only` control NV12 output, serial decoding and renderer fallback.
+
 The catalog in `runtime_options.py` validates CLI values and translates explicit
 settings to the existing environment-backed engine before importing Session or
 frontend/native modules. This preserves import-time native configuration and

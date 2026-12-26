@@ -23,7 +23,7 @@ else
 fi
 .venv/bin/python -I plus/package_runtime.py
 cp plus/Info.plist "$contents/"
-cp plus/*.py plus/Peer.swift plus/NativeDisplay.m "$resources/Engine/"
+cp plus/*.py plus/Peer.swift plus/MicrophonePeer.swift plus/NativeDisplay.m "$resources/Engine/"
 for build_helper in package_runtime cache check_deps fix_paths; do
     unlink "$resources/Engine/$build_helper.py"
 done

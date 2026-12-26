@@ -7,7 +7,7 @@ the proxy thread and hands them to the OS sound device on a separate
 PortAudio realtime callback thread, with a small jitter buffer in
 between.
 
-Two threads, no shared state with the render loop:
+The render loop never handles PCM. A Plus microphone session can pause playback:
 
   proxy audio rx thread          PortAudio callback thread
   ─────────────────────          ──────────────────────────
@@ -64,6 +64,9 @@ DEFAULT_BLOCKSIZE = 240
 # this is just a hard upper bound to stop runaway memory growth if
 # the playback callback dies.
 MAX_QUEUE_CHUNKS = 50
+# Allow the final BlackHole samples to clear the return audio path after
+# the remote microphone writer exits. Never buffer them for later playback.
+MIC_RETURN_TAIL_S = 0.35
 
 
 class AudioSink:
@@ -101,6 +104,7 @@ class AudioSink:
 
         self._queue: deque[tuple[float, np.ndarray]] = deque()
         self._lock = threading.Lock()
+        self._play_after = 0.0
         # In-flight chunk being drained across multiple callbacks.
         self._head: Optional[np.ndarray] = None
         self._head_off = 0
@@ -139,6 +143,17 @@ class AudioSink:
                 self._sr, self._ch, self._jitter_s * 1000,
             )
 
+    def set_microphone_sharing(self, active: bool) -> None:
+        """Half duplex for the paired viewer, independent of manual mute."""
+        with self._lock:
+            if active:
+                self._play_after = float("inf")
+                self._queue.clear()
+                self._head = None
+                self._head_off = 0
+            elif self._play_after == float("inf"):
+                self._play_after = time.monotonic() + MIC_RETURN_TAIL_S
+
     def feed(self, pcm: np.ndarray) -> None:
         """Push one decoded PCM chunk. Called from the proxy's audio
         RX thread; never blocks the render thread.
@@ -147,6 +162,9 @@ class AudioSink:
         possible, dropped if not.
         """
         if pcm is None or pcm.size == 0 or self._closed:
+            return
+        now = time.monotonic()
+        if now < self._play_after:
             return
         # Be liberal in what we accept: a (N,) mono array gets
         # duplicated, a (N, 1) array too. Anything else is dropped.
@@ -171,8 +189,9 @@ class AudioSink:
             return
 
         chunk_peak = float(np.abs(pcm).max())
-        now = time.monotonic()
         with self._lock:
+            if now < self._play_after or self._closed:
+                return
             if len(self._queue) >= MAX_QUEUE_CHUNKS:
                 self._queue.popleft()
             self._queue.append((now, pcm))
@@ -226,19 +245,27 @@ class AudioSink:
         # Drop chunks older than the jitter target + late-slack. This
         # keeps a network or thread stall from playing ancient audio
         # half a second behind the video once it recovers.
-        cutoff = time.monotonic() - (self._jitter_s + self._slack_late_s)
+        now = time.monotonic()
+        cutoff = now - (self._jitter_s + self._slack_late_s)
         with self._lock:
+            # Clearing a partial head on mic start and draining it here
+            # must be mutually exclusive, including during NumPy copies.
+            if now < self._play_after:
+                outdata.fill(0.0)
+                self._frames_silence += frames
+                return
             while self._queue and self._queue[0][0] < cutoff:
                 self._queue.popleft()
+            self._drain_locked(outdata, frames)
 
+    def _drain_locked(self, outdata, frames):
         idx = 0
         while idx < frames:
             if self._head is None:
-                with self._lock:
-                    if not self._queue:
-                        break
-                    _, self._head = self._queue.popleft()
-                    self._head_off = 0
+                if not self._queue:
+                    break
+                _, self._head = self._queue.popleft()
+                self._head_off = 0
             avail = len(self._head) - self._head_off
             need = frames - idx
             n = avail if avail < need else need

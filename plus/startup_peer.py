@@ -11,6 +11,9 @@ import socket
 import struct
 import select
 
+# Private SSH framing only. The HEVC/RTP datagram remains unchanged.
+BLOCK = struct.Struct("!QId")  # sequence, byte count, sender monotonic time
+
 
 def assist(path):
     # A randomly named, user-private Unix socket only exists for rendezvous.
@@ -60,7 +63,7 @@ def split_video(service, side, seconds=25):
         nonlocal ended
         if not ended:
             ended = True
-            output[1].extend(struct.pack("!QI", 0, 0))
+            output[1].extend(BLOCK.pack(0, 0, 0.0))
 
     def fallback():
         # A broken secondary requests replay on the original SSH connection.
@@ -131,7 +134,7 @@ def split_video(service, side, seconds=25):
                 # once the primary has a burst in flight, preferring the
                 # lane with fewer unacknowledged bytes.
                 idx = int(not ended and flight[0] > flight[1] + 32768)
-                block = struct.pack("!QI", serial, len(data)) + data
+                block = BLOCK.pack(serial, len(data), time.monotonic()) + data
                 output[idx].extend(block)
                 if not ended:
                     outstanding[idx].append((serial, block))

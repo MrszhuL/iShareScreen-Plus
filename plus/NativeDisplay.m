@@ -3,6 +3,21 @@
 #import <QuartzCore/QuartzCore.h>
 #import <CoreVideo/CoreVideo.h>
 
+// Called only after a user has explicitly enabled microphone forwarding
+// and the paired Mac has confirmed the virtual input is available.
+int iss_microphone_permission(int prompt) {
+    @autoreleasepool {
+        AVAuthorizationStatus status = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio];
+        if (status == AVAuthorizationStatusAuthorized) return 1;
+        if (status != AVAuthorizationStatusNotDetermined) return -1;
+        if (prompt) {
+            [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio
+                                   completionHandler:^(BOOL granted) {}];
+        }
+        return 0;
+    }
+}
+
 // A display-only child leaves all hit testing and keyboard focus with GLFW.
 @interface ISSFrameView : NSView
 @property(nonatomic, strong) AVSampleBufferDisplayLayer *video;

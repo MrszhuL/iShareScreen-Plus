@@ -64,6 +64,10 @@ class Delegate:NSObject, NSApplicationDelegate,NSWindowDelegate {
                 self.window.styleMask.insert(.miniaturizable)
                 self.window.collectionBehavior = []
                 self.openPanel()
+                if self.client.reconnectAfterStop {
+                    self.client.reconnectAfterStop=false
+                    self.client.connect()
+                }
             }
         }
         #if RENDER_CHECK
@@ -129,6 +133,7 @@ class Delegate:NSObject, NSApplicationDelegate,NSWindowDelegate {
         return false
     }
     func applicationShouldTerminate(_ sender:NSApplication)->NSApplication.TerminateReply{
+        client.reconnectAfterStop=false
         if client.page {client.persist()}
         if client.viewer?.isRunning == true {
             wantsQuit=true
